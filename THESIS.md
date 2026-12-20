@@ -90,13 +90,14 @@ Crucially, making $\nu_{l,h}$ **per-head** (with a small floor $\nu_{5,0} \ge -1
 
 | Subsystem | Shape / Spec | Parameters | Share |
 |---|---|---:|---:|
-| Tied Token Embeddings + Norms (`tok_emb`, `norm1/2/f`) | $87\times 32 + (2L+1)\times 32$ | `3,200` | 13.7% |
-| 2 Alternating Attention Blocks (`w_qkv`, `w_proj`) | $2 \times (3D^2 + D^2)$ | `8,192` | 35.2% |
-| Gated 3-Tap Causal Conv + QK-Norm + 3-Kernel Dynamic Attn + Per-Head `v_res` | `conv`, `rel_bias`, `dot/dist/rho_w`, `val_gate`, `v_res` | `1,978` | 8.5% |
-| Self-Routed 8-Expert MoE (`w1`, `w2`) | $2 \times 8 \times 16 \times 32$ | `8,192` | 35.2% |
-| Per-Neuron SparseHarmonic + `DynAct3` + Loop Emb + Self-Route + Halt + `mHC` | `tau/gam/omg/kap`, `act_router`, `loop_emb`, `mhc` | `1,024` | 4.4% |
-| Training-Only `MTP-2` Heads (discarded at inference) | $2 \times (2 \times 8 \times 32)$ | `1,024` | 4.4% |
-| **Total (Active Inference)** | | **`23,280` (`22,256`)** | **100%** |
+| Tied Token Embeddings + FiLM Norms (`tok_emb`, `norm1/2/f`) | $87\times 32 + (2L+1)\times 32$ | `3,200` | 13.75% |
+| 2 Alternating Attention Projections (`w_qkv`, `w_proj`) | $2 \times (3D^2 + D^2)$ | `8,192` | 35.19% |
+| Gated 3-Tap Causal Conv (`conv_w0/1/2`, `conv_gate`, `conv_loop_bias`) | $9D + D + L$ | `326` | 1.40% |
+| QK-Norm + 3-Kernel Dynamic Attn + Val-Gate + Per-Head `v_res` | `q/k_norm`, `rel_bias`, `dot/dist/rho_w`, `val_gate`, `v_res` | `1,332` | 5.72% |
+| Self-Routed 8-Expert MoE (`w1`, `w2`) | $2 \times 8 \times 16 \times 32$ | `8,192` | 35.19% |
+| Per-Neuron SparseHarmonic + `DynAct3` + Loop Emb + Self-Route + Halt + `mHC` | `tau/gam/omg/kap`, `act_router`, `loop_emb`, `mhc` | `1,014` | 4.36% |
+| Training-Only `MTP-2` Heads (discarded at inference) | $2 \times (2 \times 8 \times 32)$ | `1,024` | 4.40% |
+| **Total (Active Inference)** | | **`23,280` (`22,256`)** | **100.00%** |
 
 ---
 
@@ -126,9 +127,11 @@ To test true generalization rather than template memorization, we construct `bui
 
 ## 5. Experimental Results & Ablations
 
-### 5.1 Apples-to-Apples Ruler: Vanilla Llama (`23,424` params) vs. DynActReLOOM (`23,280` params)
+### 5.1 Iso-Parameter Ruler: Vanilla Llama (`23,424` params) vs. DynActReLOOM (`23,280` params)
 
-To establish a rigorous baseline, we implemented and trained a modern **Vanilla Llama-style Transformer** (`2` independent layers, $D = 32, H = 2, d_h = 16$, RoPE, Pre-RMSNorm, Causal Softmax, SwiGLU $d_{\text{ff}} = 64$, tied embeddings, AdamW + WSD + EMA) in [benchmarks/vanilla_baseline.cpp](benchmarks/vanilla_baseline.cpp) on the **exact same 386,388-dialogue dataset** for **50,000 steps**. Note that the vanilla baseline has **`+144` MORE parameters** than our model.
+To establish a rigorous iso-parameter baseline, we implemented and trained a modern **Vanilla Llama-style Transformer** (`2` independent layers, $D = 32, H = 2, d_h = 16$, RoPE, Pre-RMSNorm, Causal Softmax, SwiGLU $d_{\text{ff}} = 64$, tied embeddings, AdamW + WSD + EMA) in [benchmarks/vanilla_baseline.cpp](benchmarks/vanilla_baseline.cpp) on the **exact same 386,388-dialogue dataset** for **50,000 steps**. Note that the vanilla baseline has **`+144` MORE parameters** than our model.
+
+**Iso-Parameter vs. Iso-FLOPs Tradeoff:** Because DynActReLOOM executes 6 recurrent loops (`14.8 ms/step`) versus the 2-layer Vanilla Llama (`5.1 ms/step`), our model uses **~2.9× more compute per step** at an identical parameter budget. That tradeoff is the central thesis of this work: at a fixed **93 KB** memory footprint, spending ~2.9× recurrent test-time compute unlocks emergent algorithmic circuits (`0% → 85%` memory, `2.9% → 51.2%` logic, `0.8% → 56.7%` string) that a shallow non-recurrent Transformer cannot reach.
 
 | Metric (Zero-Leakage OOD) | Vanilla Llama (`23,424`p) @ 50k | **DynActReLOOM (`23,280`p) @ 50k** | **DynActReLOOM @ 150k** | **+ 2026 RLVR (10k)** | **+ 2026 RLVR (35k)** |
 |---|---:|---:|---:|---:|---:|
@@ -191,7 +194,7 @@ We compare **Naive GRPO** against a **2026 SOTA RLVR** stack implemented in [tra
 | **2026 SOTA RLVR (+10k)** | **`64.0%` (+2.0%)** | **`100.0%`** | **`51.4%`** | **`69.4%`** | **`85.0%`** | `60.8%` | `67.5%` |
 | **2026 SOTA RLVR (+35k)** | `60.0%` | **`100.0%`** | `44.3%` | `65.3%` | `84.2%` | **`64.2%`** | `67.1%` |
 
-Token-Diff Negative Masking + DAPO Clip-Higher completely eliminated Naive GRPO's `-12.0%` `logic_compare` regression (turning it into `+2.0%`) and established a clean elicitation Pareto frontier.
+Token-Diff Negative Masking + DAPO Clip-Higher completely eliminated Naive GRPO's `-12.0%` `logic_compare` regression (turning it into `+2.0%`). Crucially, comparing `+10k` against `+35k` RLVR steps reveals a **task Pareto frontier** under a tight `23.3k`-parameter budget: `+10k` peaks on `logic` (`69.4%`) and `memory` (`85.0%`), whereas pushing to `+35k` trades `-4.1%` on `logic` (`65.3%`) to gain `+3.4%` on `string` (`64.2%`, peak `65.0%`), rather than improving all domains monotonically.
 
 ---
 
@@ -215,5 +218,5 @@ Token-Diff Negative Masking + DAPO Clip-Higher completely eliminated Naive GRPO'
 ### Future Work
 
 1. **Subword BPE ($V = 512$) + $D = 64$ Scaling (`~100k` params at Constant Wall-Clock Speed):** Shrinking sequence length $T$ by ~3× cuts $O(T^2)$ attention cost by ~9×, enabling a 4× wider brain at the same `~15 ms/step` CPU speed.
-2. **Reviving Inactive SparseHarmonic Neurons:** `57–58%` of the 128 MoE neurons remain dead on average; auxiliary load-balancing on $\tau_m$ could unlock ~2× more effective factual capacity at zero parameter cost.
+2. **Auditing Global vs. Per-Token SparseHarmonic Utilization:** Our telemetry reports `57–58%` **per-token conditional sparsity** (`SHdead`) across the 128 MoE neurons—which is healthy token-selective gating in ReLU/MoE networks, not necessarily permanently dead units. Measuring global dataset-wide firing rates (`< 1%` activation across all tokens) and applying targeted $\tau_m$ load-balancing only to truly globally inactive neurons could recover any stranded capacity at zero parameter cost.
 3. **Latent or Explicit Scratchpad for Carry Arithmetic:** Right-to-left digit generation or scratchpad tokens for multi-digit arithmetic.
