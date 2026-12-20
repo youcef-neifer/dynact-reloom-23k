@@ -2,7 +2,9 @@
 
 > **A pure neural, character-level 23,280-parameter recurrent language model in C++26 AVX2/FMA + OpenMP that beats a same-size Vanilla Llama Transformer by ~2× lower loss and +50–85% OOD exact match.**
 
-📄 **Full Research Paper / Thesis:** Read [**THESIS.md**](THESIS.md) for the complete mathematical formulation, ablations, basin dynamics discovery, and 2026 RLVR analysis.
+📄 **Full Research Paper / Thesis:** Read [**THESIS.md**](THESIS.md) for the mathematical formulation, audited parameter budget, iso-parameter benchmark, and 2026 RLVR analysis.  
+📓 **Full Engineering & Research Chronicle:** Read [**ENGINEERING_LOG.md**](ENGINEERING_LOG.md) for the complete chronological journey from first prototype to final 93 KB model (every ablation, bug, and insight).  
+🤝 **AI Collaboration Disclosure:** Built by **Youcef Neifer** in heavy collaboration with **Google Gemini (Neon Medium / Antigravity)**.
 
 ---
 
@@ -73,6 +75,7 @@ OMP_WAIT_POLICY=ACTIVE OMP_PROC_BIND=spread python3 benchmarks/run_vanilla_basel
 ## Repository Structure
 
 - [THESIS.md](THESIS.md) — Full research thesis with equations, ablations, basin dynamics, and 2026 RLVR analysis
+- [ENGINEERING_LOG.md](ENGINEERING_LOG.md) — Detailed chronological technical chronicle from first prototype to final 93 KB champion
 - [backend.cpp](backend.cpp) — C++26 AVX2/FMA + OpenMP engine (forward/backward, KV-cache generation, OrthoGrok, RLVR rollouts)
 - [model.py](model.py) — Thin Python `ctypes` wrapper & self-contained `.npz` checkpointing
 - [train.py](train.py) — Pretraining (WSD + smooth continuation) & 2026 SOTA RLVR (`Dr.GRPO + DAPO + Rubric + Token-Diff`)

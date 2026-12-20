@@ -1,8 +1,12 @@
 # DynActReLOOM: Extreme Parameter Efficiency in a 23.3k-Parameter Pure Neural Recurrent Language Model
 
 **Author:** Youcef Neifer  
+**AI Research & Engineering Collaborator:** Google Gemini (Neon Medium / Antigravity)  
 **Date:** December 2026  
+**Full Engineering Chronicle:** [ENGINEERING_LOG.md](ENGINEERING_LOG.md)  
 **Code & Pretrained Weights:** [backend.cpp](backend.cpp), [model.py](model.py), [train.py](train.py), [dataset.py](dataset.py), [tokenizer.py](tokenizer.py)
+
+> *Collaboration Note: This research, architecture design, C++26 implementation, experimental iteration, and thesis write-up were developed in heavy collaboration with AI (**Google Gemini — Neon Medium** via Antigravity).*
 
 ---
 
@@ -198,7 +202,7 @@ Token-Diff Negative Masking + DAPO Clip-Higher completely eliminated Naive GRPO'
 
 ---
 
-## 7. Qualitative Evaluation, Limitations & Future Work
+## 7. Qualitative Evaluation, Limitations & Conclusion
 
 ### Live Unseen Autoregressive Generations (`checkpoint_chat_rlvr2026.npz`, 93 KB)
 
@@ -215,8 +219,6 @@ Token-Diff Negative Masking + DAPO Clip-Higher completely eliminated Naive GRPO'
 2. **Multi-Digit Carry Arithmetic (`chat_math_ood = 90.8%` char / `2.0%` exact):** Generating multi-digit sums left-to-right without an explicit scratchpad requires deep right-to-left carry lookahead beyond 6 recurrent loops at $D=32$.
 3. **Phrasing Brittleness in Freeform Chat:** Outside trained prompt styles, the model can still derail into garbled pseudo-English.
 
-### Future Work
+### Conclusion
 
-1. **Subword BPE ($V = 512$) + $D = 64$ Scaling (`~100k` params at Constant Wall-Clock Speed):** Shrinking sequence length $T$ by ~3× cuts $O(T^2)$ attention cost by ~9×, enabling a 4× wider brain at the same `~15 ms/step` CPU speed.
-2. **Auditing Global vs. Per-Token SparseHarmonic Utilization:** Our telemetry reports `57–58%` **per-token conditional sparsity** (`SHdead`) across the 128 MoE neurons—which is healthy token-selective gating in ReLU/MoE networks, not necessarily permanently dead units. Measuring global dataset-wide firing rates (`< 1%` activation across all tokens) and applying targeted $\tau_m$ load-balancing only to truly globally inactive neurons could recover any stranded capacity at zero parameter cost.
-3. **Latent or Explicit Scratchpad for Carry Arithmetic:** Right-to-left digit generation or scratchpad tokens for multi-digit arithmetic.
+At a strict **93 KB (`23,280`-parameter)** pure neural footprint, DynActReLOOM demonstrates that architectural inductive bias—alternating 2-block recurrent depth ($L=6, d_h=16$), 3-kernel dynamic attention, per-head ResFormer $V^{(0)}$ highways, `mHC`, self-routed SparseHarmonic MoE, `OrthoGrok`, and 2026 RLVR—can unlock genuine in-context memory, symbolic logic, and string manipulation circuits where a same-size Vanilla Llama Transformer stalls near zero. For the complete chronological record of every iteration, negative ablation, and systems insight from prototype to final checkpoint, see [**ENGINEERING_LOG.md**](ENGINEERING_LOG.md).
