@@ -1,0 +1,230 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 760" width="1160" height="760" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <!-- Subtle Drop Shadows -->
+    <filter id="shadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+    <!-- Clean Arrowheads -->
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 8.5 5 L 0 8.8 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 8.5 5 L 0 8.8 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 8.5 5 L 0 8.8 z" fill="#0D9488"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 8.5 5 L 0 8.8 z" fill="#D97706"/>
+    </marker>
+  </defs>
+
+  <!-- Crisp Paper Background -->
+  <rect x="0" y="0" width="1160" height="760" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <!-- Title Header -->
+  <text x="580" y="36" text-anchor="middle" font-size="20" font-weight="700" fill="#0F172A" letter-spacing="-0.3">
+    DynActReLOOM — Recurrent Architecture Overview
+  </text>
+  <text x="580" y="58" text-anchor="middle" font-size="12.5" font-weight="500" fill="#475569">
+    23,280 Total Params (22,256 Active Inference · ~93 KB fp32)  ·  V = 87, D = 32, L = 6 Loops, 2 Alternating Attention Blocks (H = 2, dₕ = 16), 8-Expert MoE
+  </text>
+  <line x1="36" y1="72" x2="1124" y2="72" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- ================= LEFT COLUMN: INPUT & STATE ================= -->
+  <text x="122" y="96" text-anchor="middle" font-size="11.5" font-weight="700" fill="#64748B" letter-spacing="0.8">INPUT &amp; STATE</text>
+
+  <!-- Character Input -->
+  <g filter="url(#shadow)">
+    <rect x="30" y="112" width="184" height="62" rx="9" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="122" y="138" text-anchor="middle" font-size="13" font-weight="700" fill="#0F172A">Character Input</text>
+    <text x="122" y="158" text-anchor="middle" font-size="11.5" fill="#475569">V = 87 chars · T ≤ 128</text>
+  </g>
+  <line x1="122" y1="174" x2="122" y2="206" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- Tied Token Embedding -->
+  <g filter="url(#shadow)">
+    <rect x="30" y="210" width="184" height="66" rx="9" fill="#EEF2FF" stroke="#818CF8" stroke-width="1.5"/>
+    <text x="122" y="236" text-anchor="middle" font-size="13" font-weight="700" fill="#312E81">Tied Token Embedding</text>
+    <text x="122" y="256" text-anchor="middle" font-size="11.5" fill="#4338CA">Wₑ ∈ ℝ⁸⁷ˣ³² (2,784 params)</text>
+  </g>
+  <line x1="122" y1="276" x2="122" y2="308" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- mHC 2-Stream State -->
+  <g filter="url(#shadow)">
+    <rect x="30" y="312" width="184" height="82" rx="9" fill="#F0FDFA" stroke="#2DD4BF" stroke-width="1.5"/>
+    <text x="122" y="338" text-anchor="middle" font-size="13" font-weight="700" fill="#134E4A">mHC 2-Stream State</text>
+    <text x="122" y="358" text-anchor="middle" font-size="11.5" fill="#0F766E">Streams (s₀, s₁) ∈ ℝᵀˣ³²</text>
+    <text x="122" y="377" text-anchor="middle" font-size="10.5" fill="#115E59">Birkhoff Doubly-Stochastic (n = 2)</text>
+  </g>
+
+  <!-- ================= CENTER CONTAINER: RECURRENT LOOP ================= -->
+  <rect x="256" y="88" width="644" height="606" rx="14" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.6" stroke-dasharray="7,4"/>
+
+  <!-- Loop Header Bar -->
+  <rect x="272" y="100" width="612" height="34" rx="8" fill="#1E293B"/>
+  <text x="288" y="122" font-size="13" font-weight="700" fill="#FFFFFF">Recurrent Loop  l ∈ {0, 1, 2, 3, 4, 5}</text>
+  <!-- Block 0 & Block 1 Pills -->
+  <rect x="536" y="106" width="164" height="22" rx="11" fill="#2563EB"/>
+  <text x="618" y="121" text-anchor="middle" font-size="11" font-weight="600" fill="#FFFFFF">Blk 0 (l=0,2,4): Local</text>
+  <rect x="708" y="106" width="166" height="22" rx="11" fill="#7C3AED"/>
+  <text x="791" y="121" text-anchor="middle" font-size="11" font-weight="600" fill="#FFFFFF">Blk 1 (l=1,3,5): Induction</text>
+
+  <!-- ===== SUB-BLOCK A: ATTENTION & VALUE HIGHWAY ===== -->
+  <rect x="272" y="144" width="612" height="266" rx="10" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.4"/>
+  <text x="286" y="162" font-size="11" font-weight="700" fill="#1D4ED8" letter-spacing="0.5">ATTENTION SUBLAYER  (blk = l mod 2 · H = 2, dₕ = 16)</text>
+
+  <!-- FiLM RMSNorm 1 + QKV + Causal Conv -->
+  <g filter="url(#shadow)">
+    <rect x="288" y="170" width="240" height="44" rx="7" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.2"/>
+    <text x="408" y="189" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">FiLM RMSNorm 1 + Input Gate</text>
+    <text x="408" y="205" text-anchor="middle" font-size="10.5" fill="#475569">Per-loop scale &amp; stream read</text>
+  </g>
+  <line x1="528" y1="192" x2="554" y2="192" stroke="#2563EB" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="558" y="170" width="310" height="44" rx="7" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.2"/>
+    <text x="713" y="189" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">Block blk QKV Proj + Gated 3-Tap Conv</text>
+    <text x="713" y="205" text-anchor="middle" font-size="10.5" fill="#475569">Q, K, V ∈ ℝᵀˣ³² · Causal local context</text>
+  </g>
+
+  <!-- Split down to QK-Norm/RoPE (left) and ResFormer V0 (right) -->
+  <path d="M 650 214 L 650 226 L 456 226 L 456 238" fill="none" stroke="#2563EB" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+  <path d="M 776 214 L 776 238" fill="none" stroke="#2563EB" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+
+  <!-- Left: QK-RMSNorm + RoPE + 3-Kernel Attention -->
+  <g filter="url(#shadow)">
+    <rect x="288" y="242" width="356" height="104" rx="8" fill="#FFFFFF" stroke="#60A5FA" stroke-width="1.4"/>
+    <text x="466" y="261" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1E3A8A">QK-RMSNorm · 8-Pair RoPE · 3-Kernel Dynamic Attn</text>
+    <text x="466" y="278" text-anchor="middle" font-size="10.5" fill="#475569">Per-loop &amp; per-input router (w₀, w₁, w₂) = softmax(z)</text>
+    <!-- 3 Kernel Pills -->
+    <rect x="298" y="288" width="108" height="44" rx="6" fill="#DBEAFE" stroke="#93C5FD" stroke-width="1"/>
+    <text x="352" y="307" text-anchor="middle" font-size="11" font-weight="700" fill="#1E40AF">Softmax</text>
+    <text x="352" y="323" text-anchor="middle" font-size="10" fill="#1D4ED8">b₀ ≤ 0.85</text>
+
+    <rect x="412" y="288" width="104" height="44" rx="6" fill="#E0E7FF" stroke="#A5B4FC" stroke-width="1"/>
+    <text x="464" y="307" text-anchor="middle" font-size="11" font-weight="700" fill="#3730A3">SparseReLU</text>
+    <text x="464" y="323" text-anchor="middle" font-size="10" fill="#4338CA">ReLU(s − θ)</text>
+
+    <rect x="522" y="288" width="112" height="44" rx="6" fill="#EDE9FE" stroke="#C4B5FD" stroke-width="1"/>
+    <text x="578" y="307" text-anchor="middle" font-size="10.5" font-weight="700" fill="#5B21B6">MaxCenterSp</text>
+    <text x="578" y="323" text-anchor="middle" font-size="10" fill="#6D28D9">Shift-invariant</text>
+  </g>
+
+  <!-- Right: Per-Head ResFormer V0 Highway -->
+  <g filter="url(#shadow)">
+    <rect x="664" y="242" width="204" height="104" rx="8" fill="#F5F3FF" stroke="#A78BFA" stroke-width="1.4"/>
+    <text x="766" y="263" text-anchor="middle" font-size="12" font-weight="700" fill="#4C1D95">Per-Head ResFormer V⁽⁰⁾</text>
+    <text x="766" y="281" text-anchor="middle" font-size="10.5" fill="#5B21B6">V⁽ˡ⁾ = σ(νₗ,ₕ)V⁽⁰⁾ + (1−σ)V_raw</text>
+    <line x1="680" y1="291" x2="852" y2="291" stroke="#DDD6FE" stroke-width="1"/>
+    <text x="766" y="309" text-anchor="middle" font-size="10.5" font-weight="600" fill="#4C1D95">Emergent L5 Specialization:</text>
+    <text x="766" y="325" text-anchor="middle" font-size="10.5" fill="#5B21B6">H0: α = 0.96 (Copy Highway)</text>
+    <text x="766" y="339" text-anchor="middle" font-size="10.5" fill="#5B21B6">H1: α = 0.19 (Semantic Mix)</text>
+  </g>
+  <!-- V0 feeds into Attention -->
+  <line x1="664" y1="294" x2="648" y2="294" stroke="#7C3AED" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- Attention Output -> Val-Gate + Out Proj -->
+  <line x1="466" y1="346" x2="466" y2="362" stroke="#2563EB" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
+  <g filter="url(#shadow)">
+    <rect x="288" y="365" width="580" height="34" rx="7" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.2"/>
+    <text x="578" y="387" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">Value Gate · Output Projection (w_proj) · Residual Stream Add</text>
+  </g>
+
+  <!-- Arrow from Attention Sublayer to MoE Sublayer -->
+  <line x1="578" y1="410" x2="578" y2="424" stroke="#475569" stroke-width="1.7" marker-end="url(#arrow)"/>
+
+  <!-- ===== SUB-BLOCK B: SELF-ROUTED MICRO-MOE & DYNACT3 ===== -->
+  <rect x="272" y="428" width="612" height="194" rx="10" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.4"/>
+  <text x="286" y="446" font-size="11" font-weight="700" fill="#B45309" letter-spacing="0.5">FEED-FORWARD SUBLAYER  (Self-Routed Micro-MoE · E = 8, dₑₓₚ = 16, M = 128)</text>
+
+  <!-- FiLM RMSNorm 2 + MoE -->
+  <g filter="url(#shadow)">
+    <rect x="288" y="456" width="212" height="48" rx="7" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1.2"/>
+    <text x="394" y="476" text-anchor="middle" font-size="12" font-weight="700" fill="#92400E">FiLM RMSNorm 2</text>
+    <text x="394" y="493" text-anchor="middle" font-size="10.5" fill="#78350F">Per-loop scale modulation</text>
+  </g>
+  <line x1="500" y1="480" x2="526" y2="480" stroke="#D97706" stroke-width="1.6" marker-end="url(#arrow-amber)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="530" y="456" width="338" height="48" rx="7" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.4"/>
+    <text x="699" y="476" text-anchor="middle" font-size="12" font-weight="700" fill="#92400E">Self-Routed 8-Expert MoE (W₁, W₂)</text>
+    <text x="699" y="493" text-anchor="middle" font-size="10.5" fill="#78350F">Loop l expert L2 energy → 8×8 matrix routes Loop l+1</text>
+  </g>
+
+  <!-- Arrow down from MoE center (x=699) to DynAct3 -->
+  <line x1="699" y1="504" x2="699" y2="520" stroke="#D97706" stroke-width="1.6" marker-end="url(#arrow-amber)"/>
+
+  <!-- DynAct3 Box -->
+  <g filter="url(#shadow)">
+    <rect x="288" y="524" width="580" height="86" rx="8" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.4"/>
+    <text x="578" y="544" text-anchor="middle" font-size="12.5" font-weight="700" fill="#92400E">DynAct3 — Per-Input &amp; Per-Loop 3-Primitive Adaptive Activation</text>
+    <!-- 3 Activation Pills -->
+    <rect x="302" y="555" width="224" height="44" rx="6" fill="#FEF3C7" stroke="#FCD34D" stroke-width="1"/>
+    <text x="414" y="573" text-anchor="middle" font-size="11" font-weight="700" fill="#92400E">Adaptive SparseHarmonic</text>
+    <text x="414" y="589" text-anchor="middle" font-size="10" fill="#78350F">Per-neuron (τₘ, γₘ, ωₘ, κₘ)</text>
+
+    <rect x="536" y="555" width="142" height="44" rx="6" fill="#FFEDD5" stroke="#FDBA74" stroke-width="1"/>
+    <text x="607" y="573" text-anchor="middle" font-size="11" font-weight="700" fill="#9A3412">SiLU</text>
+    <text x="607" y="589" text-anchor="middle" font-size="10" fill="#C2410C">Smooth gating</text>
+
+    <rect x="688" y="555" width="166" height="44" rx="6" fill="#FEE2E2" stroke="#FCA5A5" stroke-width="1"/>
+    <text x="771" y="573" text-anchor="middle" font-size="11" font-weight="700" fill="#991B1B">BiMul (SwiGLU)</text>
+    <text x="771" y="589" text-anchor="middle" font-size="10" fill="#B91C1C">Pairwise bilinear</text>
+  </g>
+
+  <!-- Arrow down to mHC Update -->
+  <line x1="578" y1="622" x2="578" y2="636" stroke="#0D9488" stroke-width="1.6" marker-end="url(#arrow-teal)"/>
+
+  <!-- ===== BOTTOM BAR: mHC STREAM UPDATE + HALT ===== -->
+  <g filter="url(#shadow)">
+    <rect x="290" y="640" width="576" height="42" rx="8" fill="#F0FDFA" stroke="#2DD4BF" stroke-width="1.5"/>
+    <text x="578" y="659" text-anchor="middle" font-size="12.5" font-weight="700" fill="#134E4A">Birkhoff Doubly-Stochastic mHC 2×2 Stream Update (s₀, s₁)</text>
+    <text x="578" y="674" text-anchor="middle" font-size="10.5" fill="#0F766E">+ Adaptive Computation Time (ACT) Weighted Exit</text>
+  </g>
+
+  <!-- ================= RIGHT COLUMN: OUTPUT HEADS ================= -->
+  <text x="1032" y="96" text-anchor="middle" font-size="11.5" font-weight="700" fill="#64748B" letter-spacing="0.8">OUTPUT HEADS</text>
+
+  <!-- Weighted Exit / Final RMSNorm -->
+  <g filter="url(#shadow)">
+    <rect x="938" y="210" width="192" height="68" rx="9" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="1034" y="238" text-anchor="middle" font-size="13" font-weight="700" fill="#0F172A">Weighted Exit</text>
+    <text x="1034" y="258" text-anchor="middle" font-size="11.5" fill="#475569">Final RMSNorm (D = 32)</text>
+  </g>
+  <line x1="1034" y1="278" x2="1034" y2="314" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- Tied LM Head -->
+  <g filter="url(#shadow)">
+    <rect x="938" y="318" width="192" height="82" rx="9" fill="#EEF2FF" stroke="#818CF8" stroke-width="1.6"/>
+    <text x="1034" y="346" text-anchor="middle" font-size="13.5" font-weight="700" fill="#312E81">Tied LM Head</text>
+    <text x="1034" y="366" text-anchor="middle" font-size="11.5" fill="#4338CA">Next-Char Logits (V = 87)</text>
+    <text x="1034" y="385" text-anchor="middle" font-size="10.5" fill="#4F46E5">Shares Wₑ · 0 extra params</text>
+  </g>
+
+  <!-- MTP-2 Train-Only (branched cleanly from Final RMSNorm around right edge) -->
+  <path d="M 1130 244 L 1144 244 L 1144 490 L 1134 490" fill="none" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="5,3" marker-end="url(#arrow)"/>
+
+  <rect x="938" y="446" width="192" height="88" rx="9" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.4" stroke-dasharray="5,3"/>
+  <text x="1034" y="472" text-anchor="middle" font-size="12.5" font-weight="700" fill="#334155">MTP-2 Aux Heads</text>
+  <text x="1034" y="491" text-anchor="middle" font-size="11" fill="#475569">2 × Rank-8 Future Tokens</text>
+  <text x="1034" y="508" text-anchor="middle" font-size="10.5" fill="#64748B">+1,024 train-only params</text>
+  <text x="1034" y="523" text-anchor="middle" font-size="10" font-weight="600" fill="#64748B">(discarded at inference)</text>
+
+  <!-- ================= FOREGROUND INTER-COLUMN ARROWS (CRISP Z-ORDER) ================= -->
+  <!-- Entry arrow from mHC State into FiLM RMSNorm 1 -->
+  <path d="M 214 353 L 236 353 L 236 192 L 284 192" fill="none" stroke="#475569" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <!-- Exit arrow from mHC Update to Output Column -->
+  <path d="M 866 661 L 916 661 L 916 244 L 934 244" fill="none" stroke="#475569" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <!-- Recurrence feedback loop from bottom of Loop back to mHC State -->
+  <path d="M 290 662 L 122 662 L 122 398" fill="none" stroke="#0D9488" stroke-width="1.8" stroke-dasharray="6,4" marker-end="url(#arrow-teal)"/>
+  <rect x="52" y="514" width="140" height="44" rx="7" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.2"/>
+  <text x="122" y="533" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0F766E">Recurrent Depth</text>
+  <text x="122" y="549" text-anchor="middle" font-size="11" fill="#115E59">l ← l + 1  (6 loops)</text>
+
+  <!-- ================= FOOTER PARAMETER BUDGET BAR ================= -->
+  <rect x="30" y="712" width="1100" height="32" rx="7" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="580" y="732" text-anchor="middle" font-size="11.5" font-weight="600" fill="#334155">
+    Parameter Budget (23,280 Total = 100.00%):   Emb+Norms 13.75% (3,200)  ·  2-Blk Attn 35.19% (8,192)  ·  DynAttn+Conv 7.12% (1,658)  ·  MoE 35.19% (8,192)  ·  Act+mHC 4.36% (1,014)  ·  MTP-2 4.40% (1,024)
+  </text>
+</svg>

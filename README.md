@@ -20,6 +20,10 @@ All models are trained on the **exact same 386,388-dialogue dataset** ($V = 87$ 
 | **DynActReLOOM** *(ours)* | **`23,280`** | 150k | **`0.340`** | `83.3%` | `65.9%` | `60.0%` | **`68.6%`** | `77.2%` |
 | **DynActReLOOM + 2026 RLVR** *(Dr.GRPO + DAPO + Rubric + Token-Diff)* | **`23,280`** | +10k | **`0.239`** | **`85.0%`** (`86.7%` single) | **`69.4%`** (`100%` even/odd, `64%` compare, `51.4%` 3-hop) | **`60.8%`** (`64.2%` @ 35k) | `67.5%` | **`78.2%`** |
 
+### Architecture Overview
+
+![DynActReLOOM Recurrent Architecture](assets/architecture.svg)
+
 ### Key Innovations
 - **2-Block Alternating Recurrent Attention (`L=6, H=2, DH=16`):** Separates local/previous-token mixing (Block 0) from global induction/copying (Block 1), unlocking true 2-layer induction heads at 23k params.
 - **3-Kernel Dynamic Attention:** Per-loop & per-input router over **Softmax**, **SparseReLU**, and shift-invariant **Max-Centered SparseReLU** with bounded Softmax bias ($\le 0.85$).

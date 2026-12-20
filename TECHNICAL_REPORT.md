@@ -37,27 +37,9 @@ To ensure every result reflects genuine neural generalization rather than engine
 
 ## 2. Architecture: DynActReLOOM (`23,280` Parameters)
 
-```mermaid
-flowchart TD
-    X["Character Input Tokens (V=87, T<=128)"] --> E["Tied Token Embedding (D=32)"]
-    E --> S["mHC 2-Stream State (s0, s1)"]
-    S --> L["Recurrent Loop l = 0..5 (Depth L=6)"]
-    subgraph LoopBody["Loop l Body (blk = l mod 2)"]
-        direction TB
-        N1["Per-Loop FiLM RMSNorm1 + Input Gate"] --> QKV["Block blk QKV Proj + Gated 3-Tap Causal Conv"]
-        QKV --> VRES["Per-Head ResFormer V0 Skip: v_res[l, h]"]
-        QKV --> QK["QK-RMSNorm + 8-Pair RoPE (H=2, DH=16)"]
-        QK --> ATTN["3-Kernel Dynamic Attn (SM + SpReLU + MaxCenterSp)"]
-        VRES --> ATTN
-        ATTN --> N2["Val-Gate + Out Proj + Per-Loop RMSNorm2"]
-        N2 --> MOE["Self-Routed Micro-MoE (E=8, D_EXP=16, M=128)"]
-        MOE --> ACT["3-Primitive Input-Adaptive Act (AdaptSH + SiLU + BiMul)"]
-        ACT --> MHC["Birkhoff Doubly-Stochastic mHC Update + Adaptive Halt"]
-    end
-    L --> LoopBody
-    LoopBody -->|"l < 5"| L
-    LoopBody -->|"Weighted Exit / Final"| NF["Final RMSNorm + Tied LM Head (+ MTP-2 Train-Only)"]
-```
+![DynActReLOOM Recurrent Architecture](assets/architecture.svg)
+
+*Figure 1: End-to-end DynActReLOOM architecture (`23,280` total parameters, `22,256` active at inference; ~93 KB in fp32). Each character token flows through 6 recurrent loops (`L = 6`) alternating between a local mixer block (`Blk 0`) and a global induction block (`Blk 1`), coupled via Birkhoff doubly-stochastic `mHC` streams (`n = 2`), per-head ResFormer $V^{(0)}$ value residuals, 3-kernel dynamic attention, and a self-routed 8-expert Micro-MoE with `DynAct3` adaptive activations.*
 
 ### 2.1 Alternating 2-Block Recurrent Attention ($N_{\text{attn}} = 2, L = 6, H = 2, d_h = 16$)
 
