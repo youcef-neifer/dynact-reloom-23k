@@ -1,5 +1,7 @@
 # Usage & Reproducibility Guide — DynActReLOOM (`23,280` Params)
 
+> *Transparency Note: This guide and the repository documentation/code were written by **Google Gemini (Neon Medium / Antigravity)** under the direction of **Youcef Neifer**.*
+
 This guide documents **how to build, run, chat with, evaluate, and reproduce** every training and post-training stage reported in [THESIS.md](THESIS.md) and [ENGINEERING_LOG.md](ENGINEERING_LOG.md), along with all exact CLI commands and flags used.
 
 ---

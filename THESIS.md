@@ -1,12 +1,13 @@
 # DynActReLOOM: Extreme Parameter Efficiency in a 23.3k-Parameter Pure Neural Recurrent Language Model
 
-**Author:** Youcef Neifer  
-**AI Research & Engineering Collaborator:** Google Gemini (Neon Medium / Antigravity)  
+**Project Lead (Direction, Constraints & Hypotheses):** Youcef Neifer  
+**AI Implementation & Documentation Author:** Google Gemini (Neon Medium / Antigravity)  
+**Document Type:** Independent Technical Report (not a formally defended university dissertation)  
 **Date:** December 2026  
-**Full Engineering Chronicle:** [ENGINEERING_LOG.md](ENGINEERING_LOG.md)  
+**Full Engineering Chronicle:** [ENGINEERING_LOG.md](ENGINEERING_LOG.md) | **Usage & Commands:** [USAGE.md](USAGE.md)  
 **Code & Pretrained Weights:** [backend.cpp](backend.cpp), [model.py](model.py), [train.py](train.py), [dataset.py](dataset.py), [tokenizer.py](tokenizer.py)
 
-> *Collaboration Note: This research, architecture design, C++26 implementation, experimental iteration, and thesis write-up were developed in heavy collaboration with AI (**Google Gemini — Neon Medium** via Antigravity).*
+> **Full Transparency & AI Authorship Disclosure:** All documentation in this repository (`THESIS.md`, `ENGINEERING_LOG.md`, `USAGE.md`, and `README.md`) as well as the C++26/Python implementation were **written by AI (Google Gemini — Neon Medium via Antigravity)** under the direction, constraints, hypotheses, and experimental review of Youcef Neifer. All reported metrics, parameter counts, and citations have been verified against the published checkpoints, raw run logs, and primary papers.
 
 ---
 
@@ -218,6 +219,8 @@ Token-Diff Negative Masking + DAPO Clip-Higher completely eliminated Naive GRPO'
 1. **World-Fact Storage Ceiling (`chat_know_ood = 68.6%` char):** The model reliably produces the correct factual frame (`The capital of France is ...`), confirming intent recognition and syntax, but `23.3k` total weights cannot store 420 multi-word real-world facts without collisions.
 2. **Multi-Digit Carry Arithmetic (`chat_math_ood = 90.8%` char / `2.0%` exact):** Generating multi-digit sums left-to-right without an explicit scratchpad requires deep right-to-left carry lookahead beyond 6 recurrent loops at $D=32$.
 3. **Phrasing Brittleness in Freeform Chat:** Outside trained prompt styles, the model can still derail into garbled pseudo-English.
+4. **Procedural Benchmark Scope:** The `386,388`-dialogue corpus and `780` OOD eval splits are procedurally generated natural-English tasks designed to test algorithmic generalization under zero leakage, not open-domain human benchmarks (e.g., MMLU or MT-Bench).
+5. **Single-Seed Runs (`seed=42`):** Due to CPU compute limits, each configuration was trained with a single fixed seed (`seed=42`) rather than averaged across multiple seeds with variance bars.
 
 ### Conclusion
 

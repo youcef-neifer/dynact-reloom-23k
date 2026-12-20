@@ -1,11 +1,11 @@
 # Engineering & Research Chronicle: From First Prototype to DynActReLOOM (`23,280` Params)
 
-**Author:** Youcef Neifer  
-**AI Research & Engineering Collaborator:** Google Gemini (Neon Medium / Antigravity)  
+**Project Lead (Direction, Constraints & Hypotheses):** Youcef Neifer  
+**AI Implementation & Documentation Author:** Google Gemini (Neon Medium / Antigravity)  
 **Date:** December 2026  
-**Companion Paper:** [THESIS.md](THESIS.md)
+**Companion Report:** [THESIS.md](THESIS.md) | **Usage & Commands:** [USAGE.md](USAGE.md)
 
-> **Transparency & Collaboration Note:** This entire research arc—spanning architectural ideation, mathematical derivations, C++26 AVX2/FMA + OpenMP systems engineering, zero-leakage dataset design, ablation diagnostics, and 2026 RLVR post-training—was conducted in **heavy, iterative human-AI collaboration** between Youcef Neifer (direction, constraints, architectural hypotheses, empirical critiques, and experimental decisions) and **Google Gemini (Neon Medium)** via Antigravity (implementation, C++ optimization, telemetry instrumentation, debugging, and analysis).
+> **Full Transparency & AI Authorship Disclosure:** This document and all other documentation/code in this repository were **written by AI (Google Gemini — Neon Medium via Antigravity)** under the direction, constraints, architectural hypotheses, and empirical critiques of Youcef Neifer. All reported metrics have been verified against the saved checkpoints and raw run logs.
 
 ---
 

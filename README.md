@@ -2,10 +2,10 @@
 
 > **A pure neural, character-level 23,280-parameter recurrent language model in C++26 AVX2/FMA + OpenMP that beats a same-size Vanilla Llama Transformer by ~2× lower loss and +50–85% OOD exact match.**
 
-📄 **Full Research Paper / Thesis:** Read [**THESIS.md**](THESIS.md) for the mathematical formulation, audited parameter budget, iso-parameter benchmark, verified references, and 2026 RLVR analysis.  
-📓 **Full Engineering & Research Chronicle:** Read [**ENGINEERING_LOG.md**](ENGINEERING_LOG.md) for the complete chronological journey from first prototype to final 93 KB model (every ablation, bug, and insight).  
+📄 **Technical Report:** Read [**THESIS.md**](THESIS.md) for the mathematical formulation, audited parameter budget, iso-parameter benchmark, verified references, and 2026 RLVR analysis.  
+📓 **Engineering Chronicle:** Read [**ENGINEERING_LOG.md**](ENGINEERING_LOG.md) for the complete chronological journey from first prototype to final 93 KB model (every ablation, bug, and insight).  
 🛠️ **Usage & Exact Commands Guide:** Read [**USAGE.md**](USAGE.md) for build steps, interactive chat, evaluation, all exact training/RLVR commands used, and full CLI reference.  
-🤝 **AI Collaboration Disclosure:** Built by **Youcef Neifer** in heavy collaboration with **Google Gemini (Neon Medium / Antigravity)**.
+🤝 **Full AI Transparency Disclosure:** Directed by **Youcef Neifer** (research goals, constraints, hypotheses, and experimental decisions). All documentation (`README.md`, `THESIS.md`, `ENGINEERING_LOG.md`, `USAGE.md`) and code were **written by Google Gemini (Neon Medium / Antigravity)** during iterative pair-research sessions.
 
 ---
 
