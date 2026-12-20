@@ -5,7 +5,7 @@
 📄 **Technical Report:** Read [**THESIS.md**](THESIS.md) for the mathematical formulation, audited parameter budget, iso-parameter benchmark, verified references, and 2026 RLVR analysis.  
 📓 **Engineering Chronicle:** Read [**ENGINEERING_LOG.md**](ENGINEERING_LOG.md) for the complete chronological journey from first prototype to final 93 KB model (every ablation, bug, and insight).  
 🛠️ **Usage & Exact Commands Guide:** Read [**USAGE.md**](USAGE.md) for build steps, interactive chat, evaluation, all exact training/RLVR commands used, and full CLI reference.  
-🤝 **Full AI Transparency Disclosure:** Directed by **Youcef Neifer** (research goals, constraints, hypotheses, and experimental decisions). All documentation (`README.md`, `THESIS.md`, `ENGINEERING_LOG.md`, `USAGE.md`) and code were **written by Google Gemini (Neon Medium / Antigravity)** during iterative pair-research sessions.
+🤝 **Full AI Transparency Disclosure:** Directed by **Youcef Neifer** (research goals, hard constraints, architectural/diagnostic hypotheses, experimental decisions, and review). All code and documentation (`README.md`, `THESIS.md`, `ENGINEERING_LOG.md`, `USAGE.md`) were **written by Google Gemini (Neon Medium / Antigravity)**. See [**THESIS.md §8**](THESIS.md#8-detailed-contribution--authorship-statement-human-vs-ai) for the full in-depth breakdown of Human vs. AI contributions.
 
 ---
 

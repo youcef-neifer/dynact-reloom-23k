@@ -5,7 +5,7 @@
 **Date:** December 2026  
 **Companion Report:** [THESIS.md](THESIS.md) | **Usage & Commands:** [USAGE.md](USAGE.md)
 
-> **Full Transparency & AI Authorship Disclosure:** This document and all other documentation/code in this repository were **written by AI (Google Gemini — Neon Medium via Antigravity)** under the direction, constraints, architectural hypotheses, and empirical critiques of Youcef Neifer. All reported metrics have been verified against the saved checkpoints and raw run logs.
+> **Full Transparency & AI Authorship Disclosure:** This document and all other documentation/code in this repository were **written by AI (Google Gemini — Neon Medium via Antigravity)** under the direction, constraints, architectural hypotheses, and empirical critiques of Youcef Neifer. All reported metrics have been verified against the saved checkpoints and raw run logs. For the full in-depth breakdown of Human vs. AI contributions, see [**THESIS.md §8**](THESIS.md#8-detailed-contribution--authorship-statement-human-vs-ai).
 
 ---
 

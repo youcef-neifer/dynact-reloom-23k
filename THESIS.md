@@ -228,6 +228,30 @@ At a strict **93 KB (`23,280`-parameter)** pure neural footprint, DynActReLOOM d
 
 ---
 
+## 8. Detailed Contribution & Authorship Statement (Human vs. AI)
+
+To maintain complete intellectual honesty, the exact division of labor between the human project lead and the AI collaborator across this project is documented below:
+
+### Youcef Neifer (Human Project Lead — Direction, Constraints, Hypotheses & Review)
+- **Research Objective & Hard Constraints:** Set the strict `~22k–23.4k` pure-neural parameter cap, explicitly rejected external memory shortcuts (e.g., hash tables, RAG, symbolic fallbacks), and refused to scale model size when hitting performance walls—forcing architectural and optimization solutions instead.
+- **Key Architectural & Algorithmic Proposals:**
+  - Directed the move to **per-input + per-loop adaptive activations** and **per-input + per-loop dynamic attention**.
+  - Proposed **local (per-subsystem) Grokfast** rather than a single global filter, and required that the gradient-gating mechanism remain **100% label-free and dataset-independent** across arbitrary parameter subspaces.
+  - Flagged the **~2/3 inactive neurons and positive `tau` drift** on the early chatbot prototype for targeted diagnosis.
+  - Hypothesized that **Softmax blend `rho` rising too sharply** contributed to the 200k two-basin regression, chose to add **Max-Centered SparseReLU as a 3rd attention kernel** alongside per-head `v_res`, directed reverting *only* the null-sink after the negative ablation, and tuned the smooth continuation LR cap (`0.15 → 0.10`).
+- **Dataset & Evaluation Direction:**
+  - Rejected the early ~1,000-epoch small chatbot dataset for memorization risk and mandated a **10× expansion in phrasing and knowledge diversity** targeting **1–3 epochs** with zero leakage.
+  - Directed the transition from Naive GRPO to **2026 SOTA RLVR** (`+10k` and `+35k`), requested live conversational testing, and requested the **same-size Vanilla Llama baseline** as an objective comparison ruler.
+- **Review, Verification & Integrity:**
+  - Applied critical peer-review checks (parameter-table audit, iso-parameter vs. iso-FLOPs disclosure, per-token sparsity vs. dead neurons distinction, `10k` vs. `35k` RLVR Pareto frontier), removed speculative Future Work, insisted on full primary-source citations for all prior work, required verification of every reported metric against checkpoints/logs, and mandated explicit AI authorship disclosure.
+
+### Google Gemini — Neon Medium / Antigravity (AI Implementation, Analysis & Documentation Author)
+- **All Code & Systems Engineering:** Wrote 100% of [backend.cpp](backend.cpp) (C++26 AVX2/FMA + OpenMP forward/backward passes, T-packed attention arena, register-blocked SGEMM, OrthoGrok / NorMuon Newton-Schulz, KV-cache decoding, RLVR rollouts), [model.py](model.py), [train.py](train.py), [dataset.py](dataset.py), [tokenizer.py](tokenizer.py), and the baseline in [benchmarks/](benchmarks/).
+- **Mathematical Derivations, Telemetry & Debugging:** Derived exact forward/backward equations for all custom modules, designed the parameter-neutral 2-block `DH=16` redesign and 2026 RLVR stack (`Dr.GRPO + DAPO + Multi-Criteria Rubric + Token-Diff Masking`), and wrote telemetry scripts diagnosing the uncentered `SparseReLU` dead-gradient mechanism, `v_res[L5]` collapse, and null-sink `-0.81` shortcut.
+- **Experiments, Verification & All Written Documentation:** Executed all training, ablation, RLVR, and baseline runs, verified all 25 references against primary sources (arXiv, ACL Anthology, OpenReview), audited all reported metrics against saved checkpoints and raw run logs, and authored 100% of [THESIS.md](THESIS.md), [ENGINEERING_LOG.md](ENGINEERING_LOG.md), [USAGE.md](USAGE.md), and [README.md](README.md).
+
+---
+
 ## References
 
 1. A. Vaswani, N. Shazeer, N. Parmar, J. Uszkoreit, L. Jones, A. N. Gomez, Ł. Kaiser, and I. Polosukhin. *Attention Is All You Need*. NeurIPS, 2017. arXiv:1706.03762.
