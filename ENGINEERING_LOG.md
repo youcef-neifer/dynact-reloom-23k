@@ -26,8 +26,13 @@ From the beginning, we enforced strict rules to keep the experiment scientifical
 
 ### Early Architectural Ideas That Stuck
 1. **Self-Routing Micro-MoE:** Rather than spending parameters on a separate gating network, the math/MLP neurons themselves compute expert activation energy on loop $l$ and route the sparse expert gates for loop $l+1$ via an $8 \times 8$ interaction matrix (`self_route_w`).
-2. **Learned Dynamic Attention:** Instead of a fixed Softmax kernel, attention scores combine learned per-loop and per-input dot-product scaling, RBF distance penalties, log-position temperature, and a dynamic blend between Softmax and SparseReLU.
-3. **Per-Neuron Adaptive Custom Activation (`AdaptSH` / `DynAct3`):** Each hidden neuron $m$ learns its own SparseHarmonic parameters $(\tau_m, \gamma_m, \omega_m, \kappa_m)$, dynamically blended per-input and per-loop with `SiLU` and pairwise `BiMul` (SwiGLU).
+2. **Per-Loop & Per-Input Dynamic Attention:** Rather than a fixed Softmax kernel, we made attention adapt *both* per loop and per input—combining learned dot-product scaling, RBF distance penalties, log-position temperature, and a dynamic blend between Softmax and SparseReLU.
+3. **Per-Loop & Per-Input Adaptive Custom Activation (`AdaptSH` / `DynAct3`):** Each hidden neuron $m$ learns its own SparseHarmonic parameters $(\tau_m, \gamma_m, \omega_m, \kappa_m)$, dynamically blended per-input and per-loop with `SiLU` and pairwise `BiMul` (SwiGLU).
+
+### Early Synthetic Benchmark Validation (`22,324` → `23,378` Params)
+Before pivoting to natural-English conversation, we validated the core recurrent engine on a synthetic multi-task suite (`1,000` multi-word facts + OOD arithmetic `+`, `*`, `/`, trigonometry, and string reversal):
+- At `22,324` params (`checkpoint_v3_100k.npz`, 100k steps), the pure neural model reached **`94.0%`** OOD addition, **`44.4%`** OOD multiplication, **`52.2%`** OOD division, **`90.0%`** OOD reversal (`98.7%` by `checkpoint_v50_100k.npz`), **`17.0%`** OOD trig, and **`54.2%`** exact recall on multi-word facts.
+- Running our **first RLVR post-training** (`checkpoint_rlvr2.npz`, +30k steps) pushed facts to **`61.7%`**, addition to **`95.0%`**, multiplication to **`47.2%`**, trig to **`23.6%`**, and reversal to **`91.3%`**—proving early on that *RLVR amplifies existing pretraining circuits, while structural ceilings must be solved in pretraining*.
 
 ---
 
@@ -54,22 +59,22 @@ To train a 6-loop recurrent network (`L = 6`) reliably at `~23k` params without 
 
 1. **OrthoGrok Optimizer:**
    - **24 Parallel NorMuon Slices:** Applies 3-step AVX2 Newton-Schulz spectral orthogonalization to all 2D projection matrices (`w_qkv`, `w_proj`, `w1`, `w2`), dramatically accelerating feature learning and generalization compared to vanilla AdamW.
-   - **Semantic Cosine-Gated Local Grokfast:** Instead of applying global Grokfast uniformly (which can over-amplify noisy subspaces), each parameter subsystem (per-token embeddings, FiLM norms, conv, QK-norm, relative biases, dynamic attention kernels, SparseHarmonic parameters, mHC, MTP-2) computes its own local cosine similarity $\cos(g, g_{\text{ema}})$ to gate slow-gradient amplification cleanly.
+   - **Semantic Cosine-Gated Local Grokfast:** Motivated by the question of how to avoid a single global Grokfast rule interfering across distinct subspaces *without* dataset-specific task labels, each parameter subsystem (per-token embeddings, FiLM norms, conv, QK-norm, relative biases, dynamic attention kernels, SparseHarmonic parameters, mHC, MTP-2) computes its own local cosine similarity $\cos(g, g_{\text{ema}})$ to gate slow-gradient amplification independently.
    - **Cautious Weight Decay & EMA Shadow Weights:** Weight decay only fires when update and weight share sign (`u * p > 0`), paired with an exponential moving average shadow copy ($\beta_{\text{ema}} \to 0.995$) used for all evaluations.
 2. **Manifold-Constrained Hyper-Connections (`mHC`, $n=2$):** A Birkhoff doubly-stochastic 2-stream residual state `(s0, s1)` (`+30` params) that lets the recurrent loops maintain a persistent identity stream alongside a scratchpad stream.
 3. **ResFormer $V^{(0)}$ Value Residuals:** Blends Loop 0 raw values $V^{(0)}$ directly into deeper loops $l \ge 1$, giving late loops direct access to unmodified input token representations.
 4. **Training-Only `MTP-2` Heads:** Two low-rank ($r = 8$) future-token heads (`+1,024` training-only params, discarded at inference) that densify supervision across short character spans.
 
-### Lesson from Continual Learning & Early RLVR
-- **Continual / curriculum fact scaling:** Gradually ramping active facts mid-run consistently underperformed full-mix training with adaptive LR, because shifting the data distribution mid-cosine schedule disrupted already-formed circuits.
-- **Early RLVR:** Running verifier-based GRPO on top of an under-trained base confirmed a core principle: *RLVR amplifies existing pretraining circuits, but cannot conjure missing architectural capacity out of thin air.*
+### Lessons from Continual Learning & Early Diagnostics
+- **Continual / curriculum fact scaling (500 → 1,000 facts; half vs. quarter schedule):** Gradually ramping active facts mid-run consistently underperformed full-mix training with adaptive LR, because shifting the data distribution mid-schedule disrupted already-formed circuits.
+- **Spotting Positive `tau` & Per-Token Sparsity:** On the first small-scale conversational prototype (`checkpoint_chat_200k.npz`, `ce_slow = 0.072`), weight inspection revealed that ~2/3 of `SparseHarmonic` neurons were inactive per token and `tau` had drifted positive, which we diagnosed and tuned before scaling up the dataset.
 
 ---
 
 ## Phase 4: Scaling to a Real 10×-Diversity Zero-Leakage Conversational Benchmark
 
 ### Diagnosing Memorization vs. Generalization
-Our first small-scale chatbot dataset had too few unique dialogues (~1,000+ epochs over training), making it easy to memorize templates without generalizing.
+Our first small-scale chatbot dataset (`checkpoint_chat_small100k.npz` / `checkpoint_chat_200k.npz`) had too few unique dialogues (~1,000+ epochs over training), driving training loss down to `0.072` while leaving OOD memory (`0.0%`) and string (`10.0%`) brittle due to template memorization. We therefore rebuilt the corpus to **10× phrasing and knowledge diversity** so a 50k run sees only **~1–3 epochs** instead of 1,000.
 
 ### Building `build_chatbot_dataset(seed=42)` ([dataset.py](dataset.py))
 We vectorized string-pair packing (`_pack_str_pairs`) and scaled to **`386,388` unique training dialogues** (`5.37s` build time, `~2.07` epochs over 50k steps at `B = 16`, `1.96×–2.29×` per bucket) plus **`780` strictly disjoint OOD evaluation dialogues** verified by zero-leakage assertions:
