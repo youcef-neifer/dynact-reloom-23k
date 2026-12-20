@@ -2,7 +2,7 @@
 
 > *Transparency Note: This guide and the repository documentation/code were written by **Google Gemini (Neon Medium / Antigravity)** under the direction of **Youcef Neifer**.*
 
-This guide documents **how to build, run, chat with, evaluate, and reproduce** every training and post-training stage reported in [THESIS.md](THESIS.md) and [ENGINEERING_LOG.md](ENGINEERING_LOG.md), along with all exact CLI commands and flags used.
+This guide documents **how to build, run, chat with, evaluate, and reproduce** every training and post-training stage reported in [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md) and [ENGINEERING_LOG.md](ENGINEERING_LOG.md), along with all exact CLI commands and flags used.
 
 ---
 
@@ -32,7 +32,7 @@ g++-14 -std=c++26 -O3 -march=native -ffast-math -fopenmp -shared -fPIC \
 ```
 
 ### Iso-Parameter Vanilla Llama Baseline (`benchmarks/_vanilla_backend.so`)
-*(Only needed if you want to reproduce the `23,424`-param Vanilla Llama baseline in Section 5.1 of [THESIS.md](THESIS.md).)*
+*(Only needed if you want to reproduce the `23,424`-param Vanilla Llama baseline in Section 5.1 of [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md).)*
 ```bash
 g++-14 -std=c++26 -O3 -march=native -ffast-math -fopenmp -shared -fPIC \
   benchmarks/vanilla_baseline.cpp -o benchmarks/_vanilla_backend.so
@@ -127,7 +127,7 @@ for k, (c_acc, e_acc) in evaluate_all(eng, ds.eval_splits).items():
 
 ---
 
-## 5. Exact Commands Used to Reproduce the Thesis
+## 5. Exact Commands Used to Reproduce the Technical Report
 
 > **CPU Performance Note:** Always prefix training commands with `OMP_WAIT_POLICY=ACTIVE OMP_PROC_BIND=spread` to keep OpenMP worker threads pinned and hot on 4 cores (`~14.8 ms/step` for DynActReLOOM, `~5.1 ms/step` for Vanilla Llama).
 

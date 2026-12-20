@@ -2,10 +2,10 @@
 
 > **A pure neural, character-level 23,280-parameter recurrent language model in C++26 AVX2/FMA + OpenMP that beats a same-size Vanilla Llama Transformer by ~2× lower loss and +50–85% OOD exact match.**
 
-📄 **Technical Report:** Read [**THESIS.md**](THESIS.md) for the mathematical formulation, audited parameter budget, iso-parameter benchmark, verified references, and 2026 RLVR analysis.  
+📄 **Technical Report:** Read [**TECHNICAL_REPORT.md**](TECHNICAL_REPORT.md) for the mathematical formulation, audited parameter budget, iso-parameter benchmark, verified references, and 2026 RLVR analysis.  
 📓 **Engineering Chronicle:** Read [**ENGINEERING_LOG.md**](ENGINEERING_LOG.md) for the complete chronological journey from first prototype to final 93 KB model (every ablation, bug, and insight).  
 🛠️ **Usage & Exact Commands Guide:** Read [**USAGE.md**](USAGE.md) for build steps, interactive chat, evaluation, all exact training/RLVR commands used, and full CLI reference.  
-🤝 **Full AI Transparency Disclosure:** Directed by **Youcef Neifer** (research goals, hard constraints, architectural/diagnostic hypotheses, experimental decisions, and review). All code and documentation (`README.md`, `THESIS.md`, `ENGINEERING_LOG.md`, `USAGE.md`) were **written by Google Gemini (Neon Medium / Antigravity)**. See [**THESIS.md §8**](THESIS.md#8-detailed-contribution--authorship-statement-human-vs-ai) for the full in-depth breakdown of Human vs. AI contributions.
+🤝 **Full AI Transparency Disclosure:** Directed by **Youcef Neifer** (research goals, hard constraints, architectural/diagnostic hypotheses, experimental decisions, and review). All code and documentation (`README.md`, `TECHNICAL_REPORT.md`, `ENGINEERING_LOG.md`, `USAGE.md`) were **written by Google Gemini (Neon Medium / Antigravity)**. See [**TECHNICAL_REPORT.md §8**](TECHNICAL_REPORT.md#8-detailed-contribution--authorship-statement-human-vs-ai) for the full in-depth breakdown of Human vs. AI contributions.
 
 ---
 
@@ -75,7 +75,7 @@ OMP_WAIT_POLICY=ACTIVE OMP_PROC_BIND=spread python3 benchmarks/run_vanilla_basel
 
 ## Repository Structure
 
-- [THESIS.md](THESIS.md) — Full research thesis with equations, ablations, basin dynamics, verified references, and 2026 RLVR analysis
+- [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md) — Independent technical report with equations, ablations, basin dynamics, verified references, and 2026 RLVR analysis
 - [ENGINEERING_LOG.md](ENGINEERING_LOG.md) — Detailed chronological technical chronicle from first prototype to final 93 KB champion
 - [USAGE.md](USAGE.md) — Step-by-step usage guide, interactive chat, OOD evaluation, exact training/RLVR commands used, and full CLI reference
 - [backend.cpp](backend.cpp) — C++26 AVX2/FMA + OpenMP engine (forward/backward, KV-cache generation, OrthoGrok, RLVR rollouts)

@@ -3,9 +3,9 @@
 **Project Lead (Direction, Constraints & Hypotheses):** Youcef Neifer  
 **AI Implementation & Documentation Author:** Google Gemini (Neon Medium / Antigravity)  
 **Date:** December 2026  
-**Companion Report:** [THESIS.md](THESIS.md) | **Usage & Commands:** [USAGE.md](USAGE.md)
+**Companion Report:** [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md) | **Usage & Commands:** [USAGE.md](USAGE.md)
 
-> **Full Transparency & AI Authorship Disclosure:** This document and all other documentation/code in this repository were **written by AI (Google Gemini — Neon Medium via Antigravity)** under the direction, constraints, architectural hypotheses, and empirical critiques of Youcef Neifer. All reported metrics have been verified against the saved checkpoints and raw run logs. For the full in-depth breakdown of Human vs. AI contributions, see [**THESIS.md §8**](THESIS.md#8-detailed-contribution--authorship-statement-human-vs-ai).
+> **Full Transparency & AI Authorship Disclosure:** This document and all other documentation/code in this repository were **written by AI (Google Gemini — Neon Medium via Antigravity)** under the direction, constraints, architectural hypotheses, and empirical critiques of Youcef Neifer. All reported metrics have been verified against the saved checkpoints and raw run logs. For the full in-depth breakdown of Human vs. AI contributions, see [**TECHNICAL_REPORT.md §8**](TECHNICAL_REPORT.md#8-detailed-contribution--authorship-statement-human-vs-ai).
 
 ---
 
@@ -175,7 +175,7 @@ Incorporating late-2025/2026 RLVR advances (zero extra params, `22.6 ms/step`):
 1. **Dr. GRPO:** Unbiased group-centered advantage $A_i = r_i - \bar{r}$ (removes `/ std(r)` noise amplification).
 2. **DAPO (Dynamic Sampling + Clip-Higher):** Rolls out `6` candidate prompts per step and keeps the top `4` highest-spread frontier groups (`86%–93%` active signal), scaling positive winners `1.25×` and damping negatives `0.30×`.
 3. **Multi-Criteria Deterministic Verifiable Rubric:** `0.50` exact match + `0.30` extracted entity / compare-operand / right-aligned digit-place verifier + `0.15` anti-repetition & EOS structure + `0.05` length calibration.
-4. **Token-Diff Negative Masking (inspired by MoE-stable RLVR & token-level preference masking; see [THESIS.md](THESIS.md#references)):** On $A_i < 0$ rollouts, masks out every token that matches the group's winning rollout—so negative credit *only* hits the exact wrong decision tokens.
+4. **Token-Diff Negative Masking (inspired by MoE-stable RLVR & token-level preference masking; see [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md#references)):** On $A_i < 0$ rollouts, masks out every token that matches the group's winning rollout—so negative credit *only* hits the exact wrong decision tokens.
 
 **Result (`+10k` steps, `checkpoint_chat_rlvr2026.npz`, 3.8 min):**
 - Completely eliminated the `-12.0%` `logic_compare` collapse (turning it into **`+2.0%` = `64.0%`**!).

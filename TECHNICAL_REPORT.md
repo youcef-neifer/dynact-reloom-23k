@@ -7,7 +7,7 @@
 **Full Engineering Chronicle:** [ENGINEERING_LOG.md](ENGINEERING_LOG.md) | **Usage & Commands:** [USAGE.md](USAGE.md)  
 **Code & Pretrained Weights:** [backend.cpp](backend.cpp), [model.py](model.py), [train.py](train.py), [dataset.py](dataset.py), [tokenizer.py](tokenizer.py)
 
-> **Full Transparency & AI Authorship Disclosure:** All documentation in this repository (`THESIS.md`, `ENGINEERING_LOG.md`, `USAGE.md`, and `README.md`) as well as the C++26/Python implementation were **written by AI (Google Gemini — Neon Medium via Antigravity)** under the direction, constraints, hypotheses, and experimental review of Youcef Neifer. All reported metrics, parameter counts, and citations have been verified against the published checkpoints, raw run logs, and primary papers.
+> **Full Transparency & AI Authorship Disclosure:** All documentation in this repository (`TECHNICAL_REPORT.md`, `ENGINEERING_LOG.md`, `USAGE.md`, and `README.md`) as well as the C++26/Python implementation were **written by AI (Google Gemini — Neon Medium via Antigravity)** under the direction, constraints, hypotheses, and experimental review of Youcef Neifer. All reported metrics, parameter counts, and citations have been verified against the published checkpoints, raw run logs, and primary papers.
 
 ---
 
@@ -21,7 +21,7 @@ Implemented from scratch in a zero-dependency **C++26 AVX2/FMA + OpenMP** backen
 
 ## 1. Introduction & Design Constraints
 
-Modern language models based on the Transformer [1] typically rely on hundreds of millions to hundreds of billions of parameters to acquire in-context copying, symbolic logic, and multi-turn conversational tracking. Even compact baselines such as *TinyStories-1M* [14] (`1,000,000` parameters) remain over **40× larger** than the sub-100 KB regime. This thesis asks a focused scientific question:
+Modern language models based on the Transformer [1] typically rely on hundreds of millions to hundreds of billions of parameters to acquire in-context copying, symbolic logic, and multi-turn conversational tracking. Even compact baselines such as *TinyStories-1M* [14] (`1,000,000` parameters) remain over **40× larger** than the sub-100 KB regime. This report asks a focused scientific question:
 
 > *How far can architectural inductive bias, recurrent depth [2], adaptive attention/activation kernels, spectral optimization [18], and verifiable reinforcement learning [21–24] push a pure neural language model constrained to **`~23,000` parameters**?*
 
@@ -136,7 +136,7 @@ To test true generalization rather than template memorization, we construct `bui
 
 To establish a rigorous iso-parameter baseline, we implemented and trained a modern **Vanilla Llama-style Transformer** [15] (`2` independent layers, $D = 32, H = 2, d_h = 16$, RoPE [5], Pre-RMSNorm [6], Causal Softmax [1], SwiGLU [8] $d_{\text{ff}} = 64$, tied embeddings, AdamW [16] + WSD [17] + EMA) in [benchmarks/vanilla_baseline.cpp](benchmarks/vanilla_baseline.cpp) on the **exact same 386,388-dialogue dataset** for **50,000 steps**. Note that the vanilla baseline has **`+144` MORE parameters** than our model.
 
-**Iso-Parameter vs. Iso-FLOPs Tradeoff:** Because DynActReLOOM executes 6 recurrent loops (`14.8 ms/step`) versus the 2-layer Vanilla Llama (`5.1 ms/step`), our model uses **~2.9× more compute per step** at an identical parameter budget. That tradeoff is the central thesis of this work: at a fixed **93 KB** memory footprint, spending ~2.9× recurrent test-time compute unlocks emergent algorithmic circuits (`0% → 85%` memory, `2.9% → 51.2%` logic, `0.8% → 56.7%` string) that a shallow non-recurrent Transformer cannot reach.
+**Iso-Parameter vs. Iso-FLOPs Tradeoff:** Because DynActReLOOM executes 6 recurrent loops (`14.8 ms/step`) versus the 2-layer Vanilla Llama (`5.1 ms/step`), our model uses **~2.9× more compute per step** at an identical parameter budget. That tradeoff is the central claim of this work: at a fixed **93 KB** memory footprint, spending ~2.9× recurrent test-time compute unlocks emergent algorithmic circuits (`0% → 85%` memory, `2.9% → 51.2%` logic, `0.8% → 56.7%` string) that a shallow non-recurrent Transformer cannot reach.
 
 | Metric (Zero-Leakage OOD) | Vanilla Llama (`23,424`p) @ 50k | **DynActReLOOM (`23,280`p) @ 50k** | **DynActReLOOM @ 150k** | **+ 2026 RLVR (10k)** | **+ 2026 RLVR (35k)** |
 |---|---:|---:|---:|---:|---:|
@@ -248,7 +248,7 @@ To maintain complete intellectual honesty, the exact division of labor between t
 ### Google Gemini — Neon Medium / Antigravity (AI Implementation, Analysis & Documentation Author)
 - **All Code & Systems Engineering:** Wrote 100% of [backend.cpp](backend.cpp) (C++26 AVX2/FMA + OpenMP forward/backward passes, T-packed attention arena, register-blocked SGEMM, OrthoGrok / NorMuon Newton-Schulz, KV-cache decoding, RLVR rollouts), [model.py](model.py), [train.py](train.py), [dataset.py](dataset.py), [tokenizer.py](tokenizer.py), and the baseline in [benchmarks/](benchmarks/).
 - **Mathematical Derivations, Telemetry & Debugging:** Derived exact forward/backward equations for all custom modules, designed the parameter-neutral 2-block `DH=16` redesign and 2026 RLVR stack (`Dr.GRPO + DAPO + Multi-Criteria Rubric + Token-Diff Masking`), and wrote telemetry scripts diagnosing the uncentered `SparseReLU` dead-gradient mechanism, `v_res[L5]` collapse, and null-sink `-0.81` shortcut.
-- **Experiments, Verification & All Written Documentation:** Executed all training, ablation, RLVR, and baseline runs, verified all 25 references against primary sources (arXiv, ACL Anthology, OpenReview), audited all reported metrics against saved checkpoints and raw run logs, and authored 100% of [THESIS.md](THESIS.md), [ENGINEERING_LOG.md](ENGINEERING_LOG.md), [USAGE.md](USAGE.md), and [README.md](README.md).
+- **Experiments, Verification & All Written Documentation:** Executed all training, ablation, RLVR, and baseline runs, verified all 25 references against primary sources (arXiv, ACL Anthology, OpenReview), audited all reported metrics against saved checkpoints and raw run logs, and authored 100% of [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md), [ENGINEERING_LOG.md](ENGINEERING_LOG.md), [USAGE.md](USAGE.md), and [README.md](README.md).
 
 ---
 
