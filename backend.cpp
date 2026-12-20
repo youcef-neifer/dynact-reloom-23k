@@ -1,0 +1,3628 @@
+// Modern C++26 Native AVX2/FMA + OpenMP Backend for Self-Routing DynActReLOOM + OrthoGrok
+// Compile: g++-14 -std=c++26 -O3 -march=native -ffast-math -fopenmp -shared -fPIC backend.cpp -o _loom_backend.so
+
+#include <immintrin.h>
+#include <omp.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <random>
+#include <span>
+#include <vector>
+
+namespace loom {
+
+// Compile-time architecture constants (enables full AVX2 unrolling & L1 cache residency)
+inline constexpr int V = 87;
+inline constexpr int D = 32;
+inline constexpr int N_ATTN = 2;         // 2 alternating attention blocks: blk=0 (local/prev-tok), blk=1 (global induction/copy)
+inline constexpr int H = 2;              // 2 wider heads per block!
+inline constexpr int DH = D / H;         // 16 (2x wider Q/K/V + 8 RoPE frequency pairs!)
+inline constexpr int E = 8;
+inline constexpr int D_EXP = 16;         // 8 experts x 16 = 128 neurons (offsets 2nd attention block -> 23,110 params!)
+inline constexpr int M = E * D_EXP;      // 128
+inline constexpr int L = 6;
+inline constexpr int P_ACT = 3;          // AdaptSH, SiLU, BiMul (pairwise SwiGLU)
+inline constexpr int MTP_R = 8;          // Multi-Token Prediction low-rank bottleneck dim
+inline constexpr int MAX_T = 128;
+inline constexpr float INV_SQRT_DH = 0.25f;              // 1 / sqrt(16)
+inline constexpr float INV_SQRT_E  = 0.3535533905932738f;
+inline constexpr float RES_SCALE   = 0.4082482904638630f; // 1 / sqrt(6)
+inline constexpr float INV_SQRT_3  = 0.5773502691896258f; // 1 / sqrt(3)
+inline constexpr float RMS_EPS     = 1e-6f;
+
+// Flat parameter offsets
+struct Layout {
+    static constexpr int tok_emb          = 0;
+    static constexpr int norm1            = tok_emb + V * D;          // per-loop FiLM RMSNorm1 [L, D]
+    static constexpr int norm2            = norm1 + L * D;            // per-loop FiLM RMSNorm2 [L, D]
+    static constexpr int norm_f           = norm2 + L * D;
+    static constexpr int w_qkv            = norm_f + D;               // [N_ATTN, 3*D, D]
+    static constexpr int w_proj           = w_qkv + N_ATTN * 3 * D * D; // [N_ATTN, D, D]
+    static constexpr int conv_w0          = w_proj + N_ATTN * D * D;
+    static constexpr int conv_w1          = conv_w0 + 3 * D;
+    static constexpr int conv_w2          = conv_w1 + 3 * D;
+    static constexpr int conv_gate        = conv_w2 + 3 * D;
+    static constexpr int conv_loop_bias   = conv_gate + D;
+    static constexpr int q_norm           = conv_loop_bias + L;       // [N_ATTN, DH]
+    static constexpr int k_norm           = q_norm + N_ATTN * DH;     // [N_ATTN, DH]
+    static constexpr int dot_loop_b       = k_norm + N_ATTN * DH;     // per-loop dot scale bias [L, H]
+    static constexpr int dot_w            = dot_loop_b + L * H;       // per-block per-input dot scale proj [N_ATTN, H, D]
+    static constexpr int dist_loop_b      = dot_w + N_ATTN * H * D;   // per-loop RBF dist bias [L, H]
+    static constexpr int dist_w           = dist_loop_b + L * H;      // per-block per-input RBF dist proj [N_ATTN, H, D]
+    static constexpr int log_alpha        = dist_w + N_ATTN * H * D;  // [N_ATTN, H]
+    static constexpr int rel_bias         = log_alpha + N_ATTN * H;   // [N_ATTN, H, MAX_T]
+    static constexpr int rho_loop_b       = rel_bias + N_ATTN * H * MAX_T; // per-loop 3-kernel attn bias [L, H, 3] (Softmax, SparseReLU, MaxCenteredSparse)
+    static constexpr int rho_w            = rho_loop_b + L * H * 3;   // per-block per-input 3-kernel proj [N_ATTN, H, 2, D]
+    static constexpr int sparse_theta     = rho_w + N_ATTN * H * 2 * D; // per-loop SparseReLU threshold [L, H]
+    static constexpr int sparse_margin    = sparse_theta + L * H;     // per-loop MaxCenteredSparse margin [L, H]
+    static constexpr int sparse_quad      = sparse_margin + L * H;    // per-loop Sparse quad blend [L, H]
+    static constexpr int val_gate_w       = sparse_quad + L * H;      // [N_ATTN, H, D]
+    static constexpr int val_gate_b       = val_gate_w + N_ATTN * H * D; // [N_ATTN, H]
+    static constexpr int v_res_logit      = val_gate_b + N_ATTN * H;  // per-head ResFormer value residual [L, H]
+    static constexpr int w1               = v_res_logit + L * H;
+    static constexpr int w2               = w1 + E * D_EXP * D;
+    static constexpr int sh_tau           = w2 + E * D_EXP * D;
+    static constexpr int sh_gamma         = sh_tau + M;
+    static constexpr int sh_omega         = sh_gamma + M;
+    static constexpr int sh_kappa         = sh_omega + M;
+    static constexpr int act_router       = sh_kappa + M;             // per-input 3-primitive router [3, D]
+    static constexpr int act_bias         = act_router + P_ACT * D;   // per-loop 3-primitive bias [L, 3]
+    static constexpr int loop_emb         = act_bias + L * P_ACT;
+    static constexpr int self_route_w     = loop_emb + L * D;
+    static constexpr int self_route_bias  = self_route_w + E * E;
+    static constexpr int halt_delta_scale = self_route_bias + L * E;
+    static constexpr int halt_bias        = halt_delta_scale + L;
+    static constexpr int in_gate          = halt_bias + L;
+    static constexpr int loop_mix         = in_gate + L;
+    // mHC (n=2 Manifold-Constrained Hyper-Connections, Birkhoff doubly-stochastic) [+30 params]
+    static constexpr int mhc_mix          = loop_mix + L * L;         // [L] doubly-stochastic stream mix logit
+    static constexpr int mhc_pre          = mhc_mix + L;              // [L] stream read blend into block
+    static constexpr int mhc_post         = mhc_pre + L;              // [L, 2] block write gates into s0, s1
+    static constexpr int mhc_read         = mhc_post + L * 2;         // [L] stream readout blend into h_cand
+    // MTP-2 (Multi-Token Prediction t+1, t+2 training-only heads) [+1,024 params, 0 inference cost]
+    static constexpr int mtp1_v           = mhc_read + L;             // [MTP_R, D]
+    static constexpr int mtp1_u           = mtp1_v + MTP_R * D;       // [D, MTP_R]
+    static constexpr int mtp2_v           = mtp1_u + D * MTP_R;       // [MTP_R, D]
+    static constexpr int mtp2_u           = mtp2_v + MTP_R * D;       // [D, MTP_R]
+    static constexpr int TOTAL            = mtp2_u + D * MTP_R;
+};
+
+// ---------------- AVX2 / FMA Micro-Kernels ----------------
+inline float hsum256(__m256 v) noexcept {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    lo = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(lo);
+    __m128 sums = _mm_add_ps(lo, shuf);
+    shuf = _mm_movehl_ps(shuf, sums);
+    sums = _mm_add_ss(sums, shuf);
+    return _mm_cvtss_f32(sums);
+}
+
+inline float dot32(const float* __restrict a, const float* __restrict b) noexcept {
+    __m256 s0 = _mm256_mul_ps(_mm256_loadu_ps(a),      _mm256_loadu_ps(b));
+    __m256 s1 = _mm256_mul_ps(_mm256_loadu_ps(a + 8),  _mm256_loadu_ps(b + 8));
+    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + 16), _mm256_loadu_ps(b + 16), s0);
+    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + 24), _mm256_loadu_ps(b + 24), s1);
+    return hsum256(_mm256_add_ps(s0, s1));
+}
+
+// 4-row dot product against preloaded x0..x3 (hides FMA latency & amortizes x loads 4x!)
+inline void dot32_4rows(const float* __restrict W, __m256 x0, __m256 x1, __m256 x2, __m256 x3,
+                        float* __restrict out4) noexcept {
+    __m256 r0 = _mm256_mul_ps(_mm256_loadu_ps(W),       x0);
+    __m256 r1 = _mm256_mul_ps(_mm256_loadu_ps(W + 32),  x0);
+    __m256 r2 = _mm256_mul_ps(_mm256_loadu_ps(W + 64),  x0);
+    __m256 r3 = _mm256_mul_ps(_mm256_loadu_ps(W + 96),  x0);
+
+    r0 = _mm256_fmadd_ps(_mm256_loadu_ps(W + 8),   x1, r0);
+    r1 = _mm256_fmadd_ps(_mm256_loadu_ps(W + 40),  x1, r1);
+    r2 = _mm256_fmadd_ps(_mm256_loadu_ps(W + 72),  x1, r2);
+    r3 = _mm256_fmadd_ps(_mm256_loadu_ps(W + 104), x1, r3);
+
+    r0 = _mm256_fmadd_ps(_mm256_loadu_ps(W + 16),  x2, r0);
+    r1 = _mm256_fmadd_ps(_mm256_loadu_ps(W + 48),  x2, r1);
+    r2 = _mm256_fmadd_ps(_mm256_loadu_ps(W + 80),  x2, r2);
+    r3 = _mm256_fmadd_ps(_mm256_loadu_ps(W + 112), x2, r3);
+
+    r0 = _mm256_fmadd_ps(_mm256_loadu_ps(W + 24),  x3, r0);
+    r1 = _mm256_fmadd_ps(_mm256_loadu_ps(W + 56),  x3, r1);
+    r2 = _mm256_fmadd_ps(_mm256_loadu_ps(W + 88),  x3, r2);
+    r3 = _mm256_fmadd_ps(_mm256_loadu_ps(W + 120), x3, r3);
+
+    // 4-way horizontal sum in one shot
+    __m256 t0 = _mm256_hadd_ps(r0, r1);
+    __m256 t1 = _mm256_hadd_ps(r2, r3);
+    __m256 t2 = _mm256_hadd_ps(t0, t1); // [r0_lo, r1_lo, r2_lo, r3_lo | r0_hi, r1_hi, r2_hi, r3_hi]
+    __m128 sum = _mm_add_ps(_mm256_castps256_ps128(t2), _mm256_extractf128_ps(t2, 1));
+    _mm_storeu_ps(out4, sum);
+}
+
+inline void axpy32(float* __restrict y, const float* __restrict x, float s) noexcept {
+    __m256 vs = _mm256_set1_ps(s);
+    _mm256_storeu_ps(y,      _mm256_fmadd_ps(_mm256_loadu_ps(x),      vs, _mm256_loadu_ps(y)));
+    _mm256_storeu_ps(y + 8,  _mm256_fmadd_ps(_mm256_loadu_ps(x + 8),  vs, _mm256_loadu_ps(y + 8)));
+    _mm256_storeu_ps(y + 16, _mm256_fmadd_ps(_mm256_loadu_ps(x + 16), vs, _mm256_loadu_ps(y + 16)));
+    _mm256_storeu_ps(y + 24, _mm256_fmadd_ps(_mm256_loadu_ps(x + 24), vs, _mm256_loadu_ps(y + 24)));
+}
+
+inline void axpy32_pre(float* __restrict y, __m256 x0, __m256 x1, __m256 x2, __m256 x3, float s) noexcept {
+    __m256 vs = _mm256_set1_ps(s);
+    _mm256_storeu_ps(y,      _mm256_fmadd_ps(x0, vs, _mm256_loadu_ps(y)));
+    _mm256_storeu_ps(y + 8,  _mm256_fmadd_ps(x1, vs, _mm256_loadu_ps(y + 8)));
+    _mm256_storeu_ps(y + 16, _mm256_fmadd_ps(x2, vs, _mm256_loadu_ps(y + 16)));
+    _mm256_storeu_ps(y + 24, _mm256_fmadd_ps(x3, vs, _mm256_loadu_ps(y + 24)));
+}
+
+// 4-token x 2-row AVX2/FMA SGEMM: Y[t, r] = dot32(X[t], W[r])
+// Uses 11 YMM registers (zero spills), amortizes W loads 4x and X loads 2x!
+inline void gemm_nt_d32(const float* __restrict X, int ldX,
+                        const float* __restrict W,
+                        float* __restrict Y, int ldY,
+                        int T, int Rows) noexcept {
+    int t = 0;
+    for (; t + 4 <= T; t += 4) {
+        const float* x0 = X + (t + 0) * ldX;
+        const float* x1 = X + (t + 1) * ldX;
+        const float* x2 = X + (t + 2) * ldX;
+        const float* x3 = X + (t + 3) * ldX;
+        float* y0 = Y + (t + 0) * ldY;
+        float* y1 = Y + (t + 1) * ldY;
+        float* y2 = Y + (t + 2) * ldY;
+        float* y3 = Y + (t + 3) * ldY;
+
+        int r = 0;
+        for (; r + 2 <= Rows; r += 2) {
+            const float* wa = W + (r + 0) * 32;
+            const float* wb = W + (r + 1) * 32;
+            __m256 va = _mm256_loadu_ps(wa), vb = _mm256_loadu_ps(wb);
+            __m256 vx;
+            vx = _mm256_loadu_ps(x0); __m256 a0 = _mm256_mul_ps(vx, va), b0 = _mm256_mul_ps(vx, vb);
+            vx = _mm256_loadu_ps(x1); __m256 a1 = _mm256_mul_ps(vx, va), b1 = _mm256_mul_ps(vx, vb);
+            vx = _mm256_loadu_ps(x2); __m256 a2 = _mm256_mul_ps(vx, va), b2 = _mm256_mul_ps(vx, vb);
+            vx = _mm256_loadu_ps(x3); __m256 a3 = _mm256_mul_ps(vx, va), b3 = _mm256_mul_ps(vx, vb);
+
+            for (int k = 8; k < 32; k += 8) {
+                va = _mm256_loadu_ps(wa + k);
+                vb = _mm256_loadu_ps(wb + k);
+                vx = _mm256_loadu_ps(x0 + k); a0 = _mm256_fmadd_ps(vx, va, a0); b0 = _mm256_fmadd_ps(vx, vb, b0);
+                vx = _mm256_loadu_ps(x1 + k); a1 = _mm256_fmadd_ps(vx, va, a1); b1 = _mm256_fmadd_ps(vx, vb, b1);
+                vx = _mm256_loadu_ps(x2 + k); a2 = _mm256_fmadd_ps(vx, va, a2); b2 = _mm256_fmadd_ps(vx, vb, b2);
+                vx = _mm256_loadu_ps(x3 + k); a3 = _mm256_fmadd_ps(vx, va, a3); b3 = _mm256_fmadd_ps(vx, vb, b3);
+            }
+            // 4-way horizontal sums for row r and row r+1
+            __m256 ta = _mm256_hadd_ps(_mm256_hadd_ps(a0, a1), _mm256_hadd_ps(a2, a3));
+            __m128 sa = _mm_add_ps(_mm256_castps256_ps128(ta), _mm256_extractf128_ps(ta, 1));
+            __m256 tb = _mm256_hadd_ps(_mm256_hadd_ps(b0, b1), _mm256_hadd_ps(b2, b3));
+            __m128 sb = _mm_add_ps(_mm256_castps256_ps128(tb), _mm256_extractf128_ps(tb, 1));
+            alignas(16) float fa[4], fb[4];
+            _mm_store_ps(fa, sa);
+            _mm_store_ps(fb, sb);
+            y0[r] = fa[0]; y0[r + 1] = fb[0];
+            y1[r] = fa[1]; y1[r + 1] = fb[1];
+            y2[r] = fa[2]; y2[r + 1] = fb[2];
+            y3[r] = fa[3]; y3[r + 1] = fb[3];
+        }
+        for (; r < Rows; ++r) {
+            const float* wa = W + r * 32;
+            y0[r] = dot32(wa, x0);
+            y1[r] = dot32(wa, x1);
+            y2[r] = dot32(wa, x2);
+            y3[r] = dot32(wa, x3);
+        }
+    }
+    for (; t < T; ++t) {
+        const float* xt = X + t * ldX;
+        float* yt = Y + t * ldY;
+        __m256 x0 = _mm256_loadu_ps(xt),      x1 = _mm256_loadu_ps(xt + 8);
+        __m256 x2 = _mm256_loadu_ps(xt + 16), x3 = _mm256_loadu_ps(xt + 24);
+        int r = 0;
+        for (; r + 4 <= Rows; r += 4) dot32_4rows(W + r * 32, x0, x1, x2, x3, yt + r);
+        for (; r < Rows; ++r) yt[r] = dot32(W + r * 32, xt);
+    }
+}
+
+// 2-row outer, T-inner AVX2/FMA outer-product accumulation:
+// G[r, 0..31] += sum_{t=0..T-1} S[t, r] * X[t, 0..31]
+// Loads & stores G[r] ONCE per sequence instead of T times (26x less cache traffic)!
+template <bool CheckZero = false>
+inline void gemm_tn_d32_acc(float* __restrict G,
+                            const float* __restrict S, int ldS,
+                            const float* __restrict X, int ldX,
+                            int T, int Rows) noexcept {
+    int r = 0;
+    for (; r + 2 <= Rows; r += 2) {
+        float* ga = G + (r + 0) * 32;
+        float* gb = G + (r + 1) * 32;
+        __m256 a0 = _mm256_loadu_ps(ga),      a1 = _mm256_loadu_ps(ga + 8);
+        __m256 a2 = _mm256_loadu_ps(ga + 16), a3 = _mm256_loadu_ps(ga + 24);
+        __m256 b0 = _mm256_loadu_ps(gb),      b1 = _mm256_loadu_ps(gb + 8);
+        __m256 b2 = _mm256_loadu_ps(gb + 16), b3 = _mm256_loadu_ps(gb + 24);
+
+        for (int t = 0; t < T; ++t) {
+            float sa = S[t * ldS + r];
+            float sb = S[t * ldS + r + 1];
+            if constexpr (CheckZero) {
+                if (sa == 0.0f && sb == 0.0f) continue;
+            }
+            const float* xt = X + t * ldX;
+            __m256 x0 = _mm256_loadu_ps(xt),      x1 = _mm256_loadu_ps(xt + 8);
+            __m256 x2 = _mm256_loadu_ps(xt + 16), x3 = _mm256_loadu_ps(xt + 24);
+            __m256 vsa = _mm256_set1_ps(sa);
+            __m256 vsb = _mm256_set1_ps(sb);
+            a0 = _mm256_fmadd_ps(x0, vsa, a0); a1 = _mm256_fmadd_ps(x1, vsa, a1);
+            a2 = _mm256_fmadd_ps(x2, vsa, a2); a3 = _mm256_fmadd_ps(x3, vsa, a3);
+            b0 = _mm256_fmadd_ps(x0, vsb, b0); b1 = _mm256_fmadd_ps(x1, vsb, b1);
+            b2 = _mm256_fmadd_ps(x2, vsb, b2); b3 = _mm256_fmadd_ps(x3, vsb, b3);
+        }
+        _mm256_storeu_ps(ga, a0);      _mm256_storeu_ps(ga + 8, a1);
+        _mm256_storeu_ps(ga + 16, a2); _mm256_storeu_ps(ga + 24, a3);
+        _mm256_storeu_ps(gb, b0);      _mm256_storeu_ps(gb + 8, b1);
+        _mm256_storeu_ps(gb + 16, b2); _mm256_storeu_ps(gb + 24, b3);
+    }
+    for (; r < Rows; ++r) {
+        float* ga = G + r * 32;
+        __m256 a0 = _mm256_loadu_ps(ga),      a1 = _mm256_loadu_ps(ga + 8);
+        __m256 a2 = _mm256_loadu_ps(ga + 16), a3 = _mm256_loadu_ps(ga + 24);
+        for (int t = 0; t < T; ++t) {
+            float sa = S[t * ldS + r];
+            if constexpr (CheckZero) {
+                if (sa == 0.0f) continue;
+            }
+            const float* xt = X + t * ldX;
+            __m256 vsa = _mm256_set1_ps(sa);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(xt),      vsa, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(xt + 8),  vsa, a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(xt + 16), vsa, a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(xt + 24), vsa, a3);
+        }
+        _mm256_storeu_ps(ga, a0);      _mm256_storeu_ps(ga + 8, a1);
+        _mm256_storeu_ps(ga + 16, a2); _mm256_storeu_ps(ga + 24, a3);
+    }
+}
+
+// 2-token blocked AVX2/FMA GEMM: Y[t, 0..31] (+)= sum_{k=0..K-1} A[t, k] * W[k, 0..31]
+// Amortizes W[k] loads 2x across tokens with 14 YMM registers (zero spills)!
+template <bool Accumulate = false, bool CheckZero = false>
+inline void gemm_nn_d32_2t(const float* __restrict A, int ldA,
+                           const float* __restrict W,
+                           float* __restrict Y, int ldY,
+                           int T, int K) noexcept {
+    const __m256 vzero = _mm256_setzero_ps();
+    int t = 0;
+    for (; t + 2 <= T; t += 2) {
+        const float* a0 = A + (t + 0) * ldA;
+        const float* a1 = A + (t + 1) * ldA;
+        float* y0 = Y + (t + 0) * ldY;
+        float* y1 = Y + (t + 1) * ldY;
+        __m256 c00 = Accumulate ? _mm256_loadu_ps(y0)      : vzero;
+        __m256 c01 = Accumulate ? _mm256_loadu_ps(y0 + 8)  : vzero;
+        __m256 c02 = Accumulate ? _mm256_loadu_ps(y0 + 16) : vzero;
+        __m256 c03 = Accumulate ? _mm256_loadu_ps(y0 + 24) : vzero;
+        __m256 c10 = Accumulate ? _mm256_loadu_ps(y1)      : vzero;
+        __m256 c11 = Accumulate ? _mm256_loadu_ps(y1 + 8)  : vzero;
+        __m256 c12 = Accumulate ? _mm256_loadu_ps(y1 + 16) : vzero;
+        __m256 c13 = Accumulate ? _mm256_loadu_ps(y1 + 24) : vzero;
+
+        for (int k = 0; k < K; ++k) {
+            float s0 = a0[k], s1 = a1[k];
+            if constexpr (CheckZero) {
+                if (s0 == 0.0f && s1 == 0.0f) continue;
+            }
+            const float* wk = W + k * 32;
+            __m256 w0 = _mm256_loadu_ps(wk),      w1 = _mm256_loadu_ps(wk + 8);
+            __m256 w2 = _mm256_loadu_ps(wk + 16), w3 = _mm256_loadu_ps(wk + 24);
+            __m256 vs0 = _mm256_set1_ps(s0);
+            __m256 vs1 = _mm256_set1_ps(s1);
+            c00 = _mm256_fmadd_ps(w0, vs0, c00); c01 = _mm256_fmadd_ps(w1, vs0, c01);
+            c02 = _mm256_fmadd_ps(w2, vs0, c02); c03 = _mm256_fmadd_ps(w3, vs0, c03);
+            c10 = _mm256_fmadd_ps(w0, vs1, c10); c11 = _mm256_fmadd_ps(w1, vs1, c11);
+            c12 = _mm256_fmadd_ps(w2, vs1, c12); c13 = _mm256_fmadd_ps(w3, vs1, c13);
+        }
+        _mm256_storeu_ps(y0, c00);      _mm256_storeu_ps(y0 + 8, c01);
+        _mm256_storeu_ps(y0 + 16, c02); _mm256_storeu_ps(y0 + 24, c03);
+        _mm256_storeu_ps(y1, c10);      _mm256_storeu_ps(y1 + 8, c11);
+        _mm256_storeu_ps(y1 + 16, c12); _mm256_storeu_ps(y1 + 24, c13);
+    }
+    for (; t < T; ++t) {
+        const float* a0 = A + t * ldA;
+        float* y0 = Y + t * ldY;
+        __m256 c00 = Accumulate ? _mm256_loadu_ps(y0)      : vzero;
+        __m256 c01 = Accumulate ? _mm256_loadu_ps(y0 + 8)  : vzero;
+        __m256 c02 = Accumulate ? _mm256_loadu_ps(y0 + 16) : vzero;
+        __m256 c03 = Accumulate ? _mm256_loadu_ps(y0 + 24) : vzero;
+        for (int k = 0; k < K; ++k) {
+            float s0 = a0[k];
+            if constexpr (CheckZero) {
+                if (s0 == 0.0f) continue;
+            }
+            const float* wk = W + k * 32;
+            __m256 vs0 = _mm256_set1_ps(s0);
+            c00 = _mm256_fmadd_ps(_mm256_loadu_ps(wk),      vs0, c00);
+            c01 = _mm256_fmadd_ps(_mm256_loadu_ps(wk + 8),  vs0, c01);
+            c02 = _mm256_fmadd_ps(_mm256_loadu_ps(wk + 16), vs0, c02);
+            c03 = _mm256_fmadd_ps(_mm256_loadu_ps(wk + 24), vs0, c03);
+        }
+        _mm256_storeu_ps(y0, c00);      _mm256_storeu_ps(y0 + 8, c01);
+        _mm256_storeu_ps(y0 + 16, c02); _mm256_storeu_ps(y0 + 24, c03);
+    }
+}
+
+// Expert-block-sparse 2-token AVX2/FMA MoE down-projection:
+// Skips whole 24-row inactive experts with 1 branch per expert (cuts FLOPs ~55% at k_t=3.4/8!)
+inline void moe_w2_fwd_sparse(const float* __restrict ZG, const float (*gates)[E],
+                              const float* __restrict W2, float (*out)[D], int T) noexcept {
+    const __m256 vzero = _mm256_setzero_ps();
+    int t = 0;
+    for (; t + 2 <= T; t += 2) {
+        const float* a0 = ZG + (t + 0) * M;
+        const float* a1 = ZG + (t + 1) * M;
+        __m256 c00 = vzero, c01 = vzero, c02 = vzero, c03 = vzero;
+        __m256 c10 = vzero, c11 = vzero, c12 = vzero, c13 = vzero;
+        for (int e = 0; e < E; ++e) {
+            bool act0 = (gates[t + 0][e] > 0.0f);
+            bool act1 = (gates[t + 1][e] > 0.0f);
+            if (!act0 && !act1) continue;
+            int base = e * D_EXP;
+            if (act0 && act1) {
+                for (int k = base; k < base + D_EXP; ++k) {
+                    const float* wk = W2 + k * 32;
+                    __m256 w0 = _mm256_loadu_ps(wk),      w1 = _mm256_loadu_ps(wk + 8);
+                    __m256 w2 = _mm256_loadu_ps(wk + 16), w3 = _mm256_loadu_ps(wk + 24);
+                    __m256 vs0 = _mm256_set1_ps(a0[k]);
+                    __m256 vs1 = _mm256_set1_ps(a1[k]);
+                    c00 = _mm256_fmadd_ps(w0, vs0, c00); c01 = _mm256_fmadd_ps(w1, vs0, c01);
+                    c02 = _mm256_fmadd_ps(w2, vs0, c02); c03 = _mm256_fmadd_ps(w3, vs0, c03);
+                    c10 = _mm256_fmadd_ps(w0, vs1, c10); c11 = _mm256_fmadd_ps(w1, vs1, c11);
+                    c12 = _mm256_fmadd_ps(w2, vs1, c12); c13 = _mm256_fmadd_ps(w3, vs1, c13);
+                }
+            } else if (act0) {
+                for (int k = base; k < base + D_EXP; ++k) {
+                    const float* wk = W2 + k * 32;
+                    __m256 vs0 = _mm256_set1_ps(a0[k]);
+                    c00 = _mm256_fmadd_ps(_mm256_loadu_ps(wk),      vs0, c00);
+                    c01 = _mm256_fmadd_ps(_mm256_loadu_ps(wk + 8),  vs0, c01);
+                    c02 = _mm256_fmadd_ps(_mm256_loadu_ps(wk + 16), vs0, c02);
+                    c03 = _mm256_fmadd_ps(_mm256_loadu_ps(wk + 24), vs0, c03);
+                }
+            } else {
+                for (int k = base; k < base + D_EXP; ++k) {
+                    const float* wk = W2 + k * 32;
+                    __m256 vs1 = _mm256_set1_ps(a1[k]);
+                    c10 = _mm256_fmadd_ps(_mm256_loadu_ps(wk),      vs1, c10);
+                    c11 = _mm256_fmadd_ps(_mm256_loadu_ps(wk + 8),  vs1, c11);
+                    c12 = _mm256_fmadd_ps(_mm256_loadu_ps(wk + 16), vs1, c12);
+                    c13 = _mm256_fmadd_ps(_mm256_loadu_ps(wk + 24), vs1, c13);
+                }
+            }
+        }
+        _mm256_storeu_ps(out[t + 0], c00);      _mm256_storeu_ps(out[t + 0] + 8, c01);
+        _mm256_storeu_ps(out[t + 0] + 16, c02); _mm256_storeu_ps(out[t + 0] + 24, c03);
+        _mm256_storeu_ps(out[t + 1], c10);      _mm256_storeu_ps(out[t + 1] + 8, c11);
+        _mm256_storeu_ps(out[t + 1] + 16, c12); _mm256_storeu_ps(out[t + 1] + 24, c13);
+    }
+    if (t < T) {
+        const float* a0 = ZG + t * M;
+        __m256 c00 = vzero, c01 = vzero, c02 = vzero, c03 = vzero;
+        for (int e = 0; e < E; ++e) {
+            if (gates[t][e] <= 0.0f) continue;
+            int base = e * D_EXP;
+            for (int k = base; k < base + D_EXP; ++k) {
+                const float* wk = W2 + k * 32;
+                __m256 vs0 = _mm256_set1_ps(a0[k]);
+                c00 = _mm256_fmadd_ps(_mm256_loadu_ps(wk),      vs0, c00);
+                c01 = _mm256_fmadd_ps(_mm256_loadu_ps(wk + 8),  vs0, c01);
+                c02 = _mm256_fmadd_ps(_mm256_loadu_ps(wk + 16), vs0, c02);
+                c03 = _mm256_fmadd_ps(_mm256_loadu_ps(wk + 24), vs0, c03);
+            }
+        }
+        _mm256_storeu_ps(out[t], c00);      _mm256_storeu_ps(out[t] + 8, c01);
+        _mm256_storeu_ps(out[t] + 16, c02); _mm256_storeu_ps(out[t] + 24, c03);
+    }
+}
+
+// Expert-block-sparse 2-row outer AVX2/FMA gw2 accumulation:
+// Gathers active token indices once per expert -> branchless FMA over only ~42% active tokens!
+inline void moe_gw2_bwd_sparse(float* __restrict GW2, const float* __restrict ZG,
+                               const float (*gates)[E], const float (*d_moe)[D], int T) noexcept {
+    int act_t[MAX_T];
+    for (int e = 0; e < E; ++e) {
+        int n_act = 0;
+        for (int t = 0; t < T; ++t) {
+            if (gates[t][e] > 0.0f) act_t[n_act++] = t;
+        }
+        if (n_act == 0) continue;
+        int base = e * D_EXP;
+        for (int k = 0; k < D_EXP; k += 2) {
+            int r = base + k;
+            float* ga = GW2 + (r + 0) * 32;
+            float* gb = GW2 + (r + 1) * 32;
+            __m256 a0 = _mm256_loadu_ps(ga),      a1 = _mm256_loadu_ps(ga + 8);
+            __m256 a2 = _mm256_loadu_ps(ga + 16), a3 = _mm256_loadu_ps(ga + 24);
+            __m256 b0 = _mm256_loadu_ps(gb),      b1 = _mm256_loadu_ps(gb + 8);
+            __m256 b2 = _mm256_loadu_ps(gb + 16), b3 = _mm256_loadu_ps(gb + 24);
+            for (int ia = 0; ia < n_act; ++ia) {
+                int t = act_t[ia];
+                const float* xt = d_moe[t];
+                __m256 x0 = _mm256_loadu_ps(xt),      x1 = _mm256_loadu_ps(xt + 8);
+                __m256 x2 = _mm256_loadu_ps(xt + 16), x3 = _mm256_loadu_ps(xt + 24);
+                __m256 vsa = _mm256_set1_ps(ZG[t * M + r]);
+                __m256 vsb = _mm256_set1_ps(ZG[t * M + r + 1]);
+                a0 = _mm256_fmadd_ps(x0, vsa, a0); a1 = _mm256_fmadd_ps(x1, vsa, a1);
+                a2 = _mm256_fmadd_ps(x2, vsa, a2); a3 = _mm256_fmadd_ps(x3, vsa, a3);
+                b0 = _mm256_fmadd_ps(x0, vsb, b0); b1 = _mm256_fmadd_ps(x1, vsb, b1);
+                b2 = _mm256_fmadd_ps(x2, vsb, b2); b3 = _mm256_fmadd_ps(x3, vsb, b3);
+            }
+            _mm256_storeu_ps(ga, a0);      _mm256_storeu_ps(ga + 8, a1);
+            _mm256_storeu_ps(ga + 16, a2); _mm256_storeu_ps(ga + 24, a3);
+            _mm256_storeu_ps(gb, b0);      _mm256_storeu_ps(gb + 8, b1);
+            _mm256_storeu_ps(gb + 16, b2); _mm256_storeu_ps(gb + 24, b3);
+        }
+    }
+}
+
+inline float dot8(const float* __restrict a, const float* __restrict b) noexcept {
+    return hsum256(_mm256_mul_ps(_mm256_loadu_ps(a), _mm256_loadu_ps(b)));
+}
+
+inline void axpy8(float* __restrict y, const float* __restrict x, float s) noexcept {
+    __m256 vs = _mm256_set1_ps(s);
+    _mm256_storeu_ps(y, _mm256_fmadd_ps(_mm256_loadu_ps(x), vs, _mm256_loadu_ps(y)));
+}
+
+// 8-wide AVX2 fast_exp (degree-4 polynomial, accurate to <1e-4 on [-20, 20])
+inline __m256 fast_exp8(__m256 x) noexcept {
+    x = _mm256_max_ps(_mm256_set1_ps(-20.0f), _mm256_min_ps(_mm256_set1_ps(20.0f), x));
+    const __m256 log2e = _mm256_set1_ps(1.4426950408889634f);
+    const __m256 ln2   = _mm256_set1_ps(0.6931471805599453f);
+    __m256 fk = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r  = _mm256_fnmadd_ps(fk, ln2, x);
+    __m256 p  = _mm256_fmadd_ps(r, _mm256_set1_ps(0.041666668f), _mm256_set1_ps(0.16666667f));
+    p = _mm256_fmadd_ps(r, p, _mm256_set1_ps(0.5f));
+    p = _mm256_fmadd_ps(r, p, _mm256_set1_ps(1.0f));
+    p = _mm256_fmadd_ps(r, p, _mm256_set1_ps(1.0f));
+    __m256i ki = _mm256_add_epi32(_mm256_cvtps_epi32(fk), _mm256_set1_epi32(127));
+    __m256 pow2k = _mm256_castsi256_ps(_mm256_slli_epi32(ki, 23));
+    return _mm256_mul_ps(p, pow2k);
+}
+
+inline __m256 fast_sigmoid8(__m256 x) noexcept {
+    __m256 one = _mm256_set1_ps(1.0f);
+    return _mm256_div_ps(one, _mm256_add_ps(one, fast_exp8(_mm256_sub_ps(_mm256_setzero_ps(), x))));
+}
+
+// 8-wide AVX2 fast_sincos (accurate to <5e-4)
+inline void fast_sincos8(__m256 x, __m256& s, __m256& c) noexcept {
+    const __m256 inv_2pi = _mm256_set1_ps(0.15915494309189535f);
+    const __m256 two_pi  = _mm256_set1_ps(6.2831853071795865f);
+    const __m256 pi      = _mm256_set1_ps(3.1415926535897932f);
+    const __m256 half_pi = _mm256_set1_ps(1.5707963267948966f);
+    const __m256 neg_hpi = _mm256_set1_ps(-1.5707963267948966f);
+    const __m256 neg_pi  = _mm256_set1_ps(-3.1415926535897932f);
+
+    __m256 fk = _mm256_round_ps(_mm256_mul_ps(x, inv_2pi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r  = _mm256_fnmadd_ps(fk, two_pi, x);
+
+    __m256 m_hi = _mm256_cmp_ps(r, half_pi, _CMP_GT_OQ);
+    __m256 m_lo = _mm256_cmp_ps(r, neg_hpi, _CMP_LT_OQ);
+    r = _mm256_blendv_ps(r, _mm256_sub_ps(pi, r), m_hi);
+    r = _mm256_blendv_ps(r, _mm256_sub_ps(neg_pi, r), m_lo);
+    __m256 sign_c = _mm256_blendv_ps(_mm256_set1_ps(1.0f), _mm256_set1_ps(-1.0f), _mm256_or_ps(m_hi, m_lo));
+
+    __m256 r2 = _mm256_mul_ps(r, r);
+    __m256 sp = _mm256_fmadd_ps(r2, _mm256_set1_ps(-0.0001984127f), _mm256_set1_ps(0.0083333338f));
+    sp = _mm256_fmadd_ps(r2, sp, _mm256_set1_ps(-0.16666667f));
+    sp = _mm256_fmadd_ps(r2, sp, _mm256_set1_ps(1.0f));
+    s = _mm256_mul_ps(r, sp);
+
+    __m256 cp = _mm256_fmadd_ps(r2, _mm256_set1_ps(-0.0013888889f), _mm256_set1_ps(0.041666668f));
+    cp = _mm256_fmadd_ps(r2, cp, _mm256_set1_ps(-0.5f));
+    cp = _mm256_fmadd_ps(r2, cp, _mm256_set1_ps(1.0f));
+    c = _mm256_mul_ps(sign_c, cp);
+}
+
+// Fast branchless scalar exp(x) accurate to <1e-4 for x in [-20, 20]
+inline float fast_exp(float x) noexcept {
+    x = x < -20.0f ? -20.0f : (x > 20.0f ? 20.0f : x);
+    constexpr float log2e = 1.4426950408889634f;
+    constexpr float ln2   = 0.6931471805599453f;
+    float fx = x * log2e;
+    int k = static_cast<int>(fx >= 0.0f ? (fx + 0.5f) : (fx - 0.5f));
+    float r = x - static_cast<float>(k) * ln2;
+    float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * 0.041666668f)));
+    uint32_t bits = static_cast<uint32_t>(k + 127) << 23;
+    float pow2k;
+    std::memcpy(&pow2k, &bits, sizeof(float));
+    return p * pow2k;
+}
+
+inline float fast_sigmoid(float x) noexcept { return 1.0f / (1.0f + fast_exp(-x)); }
+inline float fast_log(float x) noexcept {
+    uint32_t bits;
+    std::memcpy(&bits, &x, sizeof(float));
+    int e = static_cast<int>((bits >> 23) & 0xFF) - 127;
+    bits = (bits & 0x007FFFFFu) | 0x3F800000u;
+    float m;
+    std::memcpy(&m, &bits, sizeof(float));
+    float y = m - 1.0f;
+    float p = y * (0.9999964239f + y * (-0.4998741238f + y * (0.3317990258f + y * (-0.2407338084f + y * 0.1676540711f))));
+    return static_cast<float>(e) * 0.6931471805599453f + p;
+}
+inline float fast_softplus(float x) noexcept {
+    if (x > 15.0f) return x;
+    if (x < -15.0f) return fast_exp(x);
+    return fast_log(1.0f + fast_exp(x));
+}
+
+inline void rmsnorm_fwd32(const float* __restrict x, const float* __restrict w,
+                          float* __restrict y, float& inv_rms) noexcept {
+    __m256 x0 = _mm256_loadu_ps(x),      x1 = _mm256_loadu_ps(x + 8);
+    __m256 x2 = _mm256_loadu_ps(x + 16), x3 = _mm256_loadu_ps(x + 24);
+    __m256 s0 = _mm256_fmadd_ps(x2, x2, _mm256_mul_ps(x0, x0));
+    __m256 s1 = _mm256_fmadd_ps(x3, x3, _mm256_mul_ps(x1, x1));
+    float ss = hsum256(_mm256_add_ps(s0, s1));
+    inv_rms = 1.0f / std::sqrt(ss * (1.0f / 32.0f) + RMS_EPS);
+    __m256 vi = _mm256_set1_ps(inv_rms);
+    _mm256_storeu_ps(y,      _mm256_mul_ps(_mm256_mul_ps(x0, vi), _mm256_loadu_ps(w)));
+    _mm256_storeu_ps(y + 8,  _mm256_mul_ps(_mm256_mul_ps(x1, vi), _mm256_loadu_ps(w + 8)));
+    _mm256_storeu_ps(y + 16, _mm256_mul_ps(_mm256_mul_ps(x2, vi), _mm256_loadu_ps(w + 16)));
+    _mm256_storeu_ps(y + 24, _mm256_mul_ps(_mm256_mul_ps(x3, vi), _mm256_loadu_ps(w + 24)));
+}
+
+inline void rmsnorm_bwd32(const float* __restrict x, const float* __restrict w,
+                          const float* __restrict dy, float inv_rms,
+                          float* __restrict dx, float* __restrict dw) noexcept {
+    __m256 vi = _mm256_set1_ps(inv_rms);
+    __m256 xh0 = _mm256_mul_ps(_mm256_loadu_ps(x),      vi);
+    __m256 xh1 = _mm256_mul_ps(_mm256_loadu_ps(x + 8),  vi);
+    __m256 xh2 = _mm256_mul_ps(_mm256_loadu_ps(x + 16), vi);
+    __m256 xh3 = _mm256_mul_ps(_mm256_loadu_ps(x + 24), vi);
+
+    __m256 dy0 = _mm256_loadu_ps(dy),      dy1 = _mm256_loadu_ps(dy + 8);
+    __m256 dy2 = _mm256_loadu_ps(dy + 16), dy3 = _mm256_loadu_ps(dy + 24);
+    __m256 w0  = _mm256_loadu_ps(w),       w1  = _mm256_loadu_ps(w + 8);
+    __m256 w2  = _mm256_loadu_ps(w + 16),  w3  = _mm256_loadu_ps(w + 24);
+
+    _mm256_storeu_ps(dw,      _mm256_fmadd_ps(dy0, xh0, _mm256_loadu_ps(dw)));
+    _mm256_storeu_ps(dw + 8,  _mm256_fmadd_ps(dy1, xh1, _mm256_loadu_ps(dw + 8)));
+    _mm256_storeu_ps(dw + 16, _mm256_fmadd_ps(dy2, xh2, _mm256_loadu_ps(dw + 16)));
+    _mm256_storeu_ps(dw + 24, _mm256_fmadd_ps(dy3, xh3, _mm256_loadu_ps(dw + 24)));
+
+    __m256 dw0 = _mm256_mul_ps(dy0, w0), dw1 = _mm256_mul_ps(dy1, w1);
+    __m256 dw2 = _mm256_mul_ps(dy2, w2), dw3 = _mm256_mul_ps(dy3, w3);
+    __m256 d0 = _mm256_fmadd_ps(dw2, xh2, _mm256_mul_ps(dw0, xh0));
+    __m256 d1 = _mm256_fmadd_ps(dw3, xh3, _mm256_mul_ps(dw1, xh1));
+    __m256 vc = _mm256_set1_ps(hsum256(_mm256_add_ps(d0, d1)) * (1.0f / 32.0f));
+
+    _mm256_storeu_ps(dx,      _mm256_fmadd_ps(vi, _mm256_fnmadd_ps(xh0, vc, dw0), _mm256_loadu_ps(dx)));
+    _mm256_storeu_ps(dx + 8,  _mm256_fmadd_ps(vi, _mm256_fnmadd_ps(xh1, vc, dw1), _mm256_loadu_ps(dx + 8)));
+    _mm256_storeu_ps(dx + 16, _mm256_fmadd_ps(vi, _mm256_fnmadd_ps(xh2, vc, dw2), _mm256_loadu_ps(dx + 16)));
+    _mm256_storeu_ps(dx + 24, _mm256_fmadd_ps(vi, _mm256_fnmadd_ps(xh3, vc, dw3), _mm256_loadu_ps(dx + 24)));
+}
+
+inline void rmsnorm_fwd16(const float* __restrict x, const float* __restrict w,
+                          float* __restrict y, float& inv_rms) noexcept {
+    __m256 x0 = _mm256_loadu_ps(x), x1 = _mm256_loadu_ps(x + 8);
+    float ss = hsum256(_mm256_fmadd_ps(x1, x1, _mm256_mul_ps(x0, x0)));
+    inv_rms = 1.0f / std::sqrt(ss * 0.0625f + RMS_EPS);
+    __m256 vi = _mm256_set1_ps(inv_rms);
+    _mm256_storeu_ps(y,     _mm256_mul_ps(_mm256_mul_ps(x0, vi), _mm256_loadu_ps(w)));
+    _mm256_storeu_ps(y + 8, _mm256_mul_ps(_mm256_mul_ps(x1, vi), _mm256_loadu_ps(w + 8)));
+}
+
+inline void rmsnorm_bwd16(const float* __restrict x, const float* __restrict w,
+                          const float* __restrict dy, float inv_rms,
+                          float* __restrict dx, float* __restrict dw) noexcept {
+    __m256 vi = _mm256_set1_ps(inv_rms);
+    __m256 xh0 = _mm256_mul_ps(_mm256_loadu_ps(x), vi);
+    __m256 xh1 = _mm256_mul_ps(_mm256_loadu_ps(x + 8), vi);
+    __m256 dy0 = _mm256_loadu_ps(dy), dy1 = _mm256_loadu_ps(dy + 8);
+    __m256 w0  = _mm256_loadu_ps(w),  w1  = _mm256_loadu_ps(w + 8);
+    _mm256_storeu_ps(dw,     _mm256_fmadd_ps(dy0, xh0, _mm256_loadu_ps(dw)));
+    _mm256_storeu_ps(dw + 8, _mm256_fmadd_ps(dy1, xh1, _mm256_loadu_ps(dw + 8)));
+    __m256 dw0 = _mm256_mul_ps(dy0, w0), dw1 = _mm256_mul_ps(dy1, w1);
+    __m256 vc = _mm256_set1_ps(hsum256(_mm256_fmadd_ps(dw1, xh1, _mm256_mul_ps(dw0, xh0))) * 0.0625f);
+    _mm256_storeu_ps(dx,     _mm256_fmadd_ps(vi, _mm256_fnmadd_ps(xh0, vc, dw0), _mm256_loadu_ps(dx)));
+    _mm256_storeu_ps(dx + 8, _mm256_fmadd_ps(vi, _mm256_fnmadd_ps(xh1, vc, dw1), _mm256_loadu_ps(dx + 8)));
+}
+
+inline float dot16(const float* __restrict a, const float* __restrict b) noexcept {
+    __m256 s = _mm256_fmadd_ps(_mm256_loadu_ps(a + 8), _mm256_loadu_ps(b + 8),
+                               _mm256_mul_ps(_mm256_loadu_ps(a), _mm256_loadu_ps(b)));
+    return hsum256(s);
+}
+
+// ---------------- Precomputed Tables (RoPE + log_pos) ----------------
+struct StaticTables {
+    alignas(32) float rope_cos[MAX_T][DH / 2];
+    alignas(32) float rope_sin[MAX_T][DH / 2];
+    alignas(32) float log_pos[MAX_T];
+
+    StaticTables() {
+        constexpr int half = DH / 2;
+        for (int t = 0; t < MAX_T; ++t) {
+            log_pos[t] = std::log(static_cast<float>(t + 2));
+            for (int i = 0; i < half; ++i) {
+                float inv_f = 1.0f / std::pow(1000.0f, static_cast<float>(i) / static_cast<float>(half));
+                float ang = static_cast<float>(t) * inv_f;
+                rope_cos[t][i] = std::cos(ang);
+                rope_sin[t][i] = std::sin(ang);
+            }
+        }
+    }
+};
+
+// ---------------- Per-Thread Workspace (Zero Heap Allocations!) ----------------
+struct LoopTape {
+    alignas(32) float h_prev[MAX_T][D];
+    alignas(32) float h_in[MAX_T][D];
+    alignas(32) float n1_out[MAX_T][D];
+    float n1_inv[MAX_T];
+
+    alignas(32) float qkv_raw[MAX_T][3 * D];
+    alignas(32) float qkv_c[MAX_T][3 * D];
+    float c_gate[MAX_T];
+
+    alignas(32) float q_raw[H][MAX_T][DH];
+    alignas(32) float k_raw[H][MAX_T][DH];
+    float q_inv[H][MAX_T];
+    float k_inv[H][MAX_T];
+    alignas(32) float q_rot[H][MAX_T][DH];
+    alignas(32) float k_rot[H][MAX_T][DH];
+    alignas(32) float v_raw[H][MAX_T][DH];
+    alignas(32) float v_mat[H][MAX_T][DH];
+
+    float sp_sum[H][MAX_T];
+    float mc_sum[H][MAX_T];
+    float max_tok[H][MAX_T];
+    int16_t arg_max[H][MAX_T];
+    float dyn_dot[H][MAX_T];
+    float dyn_dist_pre[H][MAX_T];
+    float dyn_kw[H][MAX_T][3];
+    alignas(32) float attn_v[MAX_T][D];
+    alignas(32) float v_gate[MAX_T][H];
+
+    alignas(32) float h_mid[MAX_T][D];
+    alignas(32) float x_norm[MAX_T][D];
+    float n2_inv[MAX_T];
+
+    alignas(32) float z_pre[MAX_T][M];
+    alignas(32) float sig_z[MAX_T][M];
+    alignas(32) float z_act[MAX_T][M];
+    alignas(32) float w_act[MAX_T][P_ACT];
+    alignas(32) float act_pre[MAX_T][P_ACT];
+
+    alignas(32) float neuron_energy[MAX_T][E];
+    alignas(32) float gates[MAX_T][E];
+    alignas(32) float gates_pre[MAX_T][E];
+    alignas(32) float z_gated[MAX_T][M];
+
+    alignas(32) float s0_in[MAX_T][D];
+    alignas(32) float s1_in[MAX_T][D];
+    alignas(32) float s0_out[MAX_T][D];
+    alignas(32) float s1_out[MAX_T][D];
+    alignas(32) float blk_delta[MAX_T][D];
+    alignas(32) float h_cand[MAX_T][D];
+    alignas(32) float h_out_l[MAX_T][D];
+    float mix_w[L];
+
+    float state_delta[MAX_T];
+    float p_halt[MAX_T];
+    float w_exit[MAX_T];
+    float survival_before[MAX_T];
+};
+
+struct SampleWorkspace {
+    alignas(32) float x0[MAX_T][D];
+    alignas(32) float h_final[MAX_T][D];
+    alignas(32) float norm_f_out[MAX_T][D];
+    float nf_inv[MAX_T];
+    alignas(32) float logits[MAX_T][V];
+    alignas(32) float probs[MAX_T][V];
+    float tok_conf[MAX_T];
+
+    LoopTape tape[L];
+    // T-packed contiguous attention arena: 5 planes (psm, rsp, psp, rmc, pmc)
+    alignas(32) float attn_arena[L * 5 * H * MAX_T * MAX_T];
+    inline float* attn_psm(int l, int h, int i, int T) noexcept { return attn_arena + ((l * 5 + 0) * H + h) * (T * T) + i * T; }
+    inline float* attn_rsp(int l, int h, int i, int T) noexcept { return attn_arena + ((l * 5 + 1) * H + h) * (T * T) + i * T; }
+    inline float* attn_psp(int l, int h, int i, int T) noexcept { return attn_arena + ((l * 5 + 2) * H + h) * (T * T) + i * T; }
+    inline float* attn_rmc(int l, int h, int i, int T) noexcept { return attn_arena + ((l * 5 + 3) * H + h) * (T * T) + i * T; }
+    inline float* attn_pmc(int l, int h, int i, int T) noexcept { return attn_arena + ((l * 5 + 4) * H + h) * (T * T) + i * T; }
+    inline const float* attn_psm(int l, int h, int i, int T) const noexcept { return attn_arena + ((l * 5 + 0) * H + h) * (T * T) + i * T; }
+    inline const float* attn_rsp(int l, int h, int i, int T) const noexcept { return attn_arena + ((l * 5 + 1) * H + h) * (T * T) + i * T; }
+    inline const float* attn_psp(int l, int h, int i, int T) const noexcept { return attn_arena + ((l * 5 + 2) * H + h) * (T * T) + i * T; }
+    inline const float* attn_rmc(int l, int h, int i, int T) const noexcept { return attn_arena + ((l * 5 + 3) * H + h) * (T * T) + i * T; }
+    inline const float* attn_pmc(int l, int h, int i, int T) const noexcept { return attn_arena + ((l * 5 + 4) * H + h) * (T * T) + i * T; }
+
+    // Backward scratch buffers
+    alignas(32) float dh_out[MAX_T][D];
+    alignas(32) float dh_hist[L][MAX_T][D];
+    alignas(32) float dx0[MAX_T][D];
+    alignas(32) float dgates_next[MAX_T][E];
+    alignas(32) float dsurvival_next[MAX_T];
+    alignas(32) float d_h_cur[MAX_T][D];
+    alignas(32) float d_s0[MAX_T][D];
+    alignas(32) float d_s1[MAX_T][D];
+    alignas(32) float d_h_mid[MAX_T][D];
+    alignas(32) float d_attn_out[MAX_T][D];
+    alignas(32) float d_q_rot[H][MAX_T][DH];
+    alignas(32) float d_k_rot[H][MAX_T][DH];
+    alignas(32) float d_v[H][MAX_T][DH];
+    alignas(32) float d_v0[H][MAX_T][DH];
+    alignas(32) float d_qkv[MAX_T][3 * D];
+    alignas(32) float d_qkv_raw[MAX_T][3 * D];
+    alignas(32) float d_z_act[MAX_T][M];
+    alignas(32) float dz_buf[MAX_T][M];
+    alignas(32) float d_moe_out[MAX_T][D];
+    alignas(32) float gated_buf[MAX_T][D];
+    alignas(32) float d_proj_scaled[MAX_T][D];
+    alignas(32) float d_x_norm[MAX_T][D];
+};
+
+// ---------------- AVX2 Newton-Schulz Spectral Orthogonalization (2D & Batched 3D) ----------------
+inline void newton_schulz_2d(float* __restrict dst, const float* __restrict src,
+                             int rows, int cols, int steps = 3) {
+    constexpr float a = 3.4445f, b = -4.7750f, c = 2.0315f;
+    const bool trans = rows > cols;
+    const int R = trans ? cols : rows;
+    const int C = trans ? rows : cols;
+    // R <= 32, C <= 32 (all our slices are 32x32 or 24x32 -> C is multiple of 8, R is multiple of 8!)
+    alignas(32) float X[32 * 32];
+    alignas(32) float A[32 * 32];
+    alignas(32) float B[32 * 32];
+    alignas(32) float Xn[32 * 32];
+
+    float norm2 = 0.0f;
+    for (int r = 0; r < R; ++r) {
+        for (int col = 0; col < C; ++col) {
+            float val = trans ? src[col * cols + r] : src[r * cols + col];
+            X[r * C + col] = val;
+            norm2 += val * val;
+        }
+    }
+    float inv_n = 1.0f / (std::sqrt(norm2) + 1e-7f);
+    __m256 vinv = _mm256_set1_ps(inv_n);
+    int n_tot = R * C;
+    int idx = 0;
+    for (; idx + 8 <= n_tot; idx += 8) _mm256_storeu_ps(X + idx, _mm256_mul_ps(_mm256_loadu_ps(X + idx), vinv));
+    for (; idx < n_tot; ++idx) X[idx] *= inv_n;
+
+    for (int s = 0; s < steps; ++s) {
+        // A = X @ X^T (R x R, symmetric) using AVX2
+        for (int i = 0; i < R; ++i) {
+            const float* xi = X + i * C;
+            for (int j = i; j < R; ++j) {
+                const float* xj = X + j * C;
+                __m256 vacc = _mm256_setzero_ps();
+                int k = 0;
+                for (; k + 8 <= C; k += 8) vacc = _mm256_fmadd_ps(_mm256_loadu_ps(xi + k), _mm256_loadu_ps(xj + k), vacc);
+                float sum = hsum256(vacc);
+                for (; k < C; ++k) sum += xi[k] * xj[k];
+                A[i * R + j] = sum;
+                A[j * R + i] = sum;
+            }
+        }
+        // B = b*A + c*(A @ A) using AVX2 (A is symmetric, so A[k][j] == A[j][k]!)
+        for (int i = 0; i < R; ++i) {
+            const float* ai = A + i * R;
+            for (int j = i; j < R; ++j) {
+                const float* aj = A + j * R;
+                __m256 vacc = _mm256_setzero_ps();
+                int k = 0;
+                for (; k + 8 <= R; k += 8) vacc = _mm256_fmadd_ps(_mm256_loadu_ps(ai + k), _mm256_loadu_ps(aj + k), vacc);
+                float sum = hsum256(vacc);
+                for (; k < R; ++k) sum += ai[k] * aj[k];
+                float val = b * ai[j] + c * sum;
+                B[i * R + j] = val;
+                B[j * R + i] = val;
+            }
+        }
+        // Xn = a*X + B @ X using AVX2 row broadcast-FMA
+        __m256 va = _mm256_set1_ps(a);
+        for (int i = 0; i < R; ++i) {
+            float* xni = Xn + i * C;
+            const float* xi = X + i * C;
+            const float* bi = B + i * R;
+            int col = 0;
+            for (; col + 8 <= C; col += 8) {
+                __m256 acc = _mm256_mul_ps(va, _mm256_loadu_ps(xi + col));
+                for (int k = 0; k < R; ++k) {
+                    acc = _mm256_fmadd_ps(_mm256_set1_ps(bi[k]), _mm256_loadu_ps(X + k * C + col), acc);
+                }
+                _mm256_storeu_ps(xni + col, acc);
+            }
+            for (; col < C; ++col) {
+                float sum = a * xi[col];
+                for (int k = 0; k < R; ++k) sum += bi[k] * X[k * C + col];
+                xni[col] = sum;
+            }
+        }
+        std::memcpy(X, Xn, sizeof(float) * n_tot);
+    }
+
+    float scale = std::sqrt(std::max(1.0f, static_cast<float>(rows) / static_cast<float>(cols)));
+    for (int r = 0; r < R; ++r) {
+        for (int col = 0; col < C; ++col) {
+            float val = X[r * C + col] * scale;
+            if (trans) dst[col * cols + r] = val;
+            else       dst[r * cols + col] = val;
+        }
+    }
+}
+
+// ---------------- Telemetry Output Struct (C ABI) ----------------
+struct DiagResult {
+    float ok_chars;
+    float tot_chars;
+    float ok_ex;
+    float tot_ex;
+    float k_mean;
+    float zero_exp_pct;
+    float depth_mean;
+    float attn_ent;
+    float attn_zero_pct;
+    float attn_rho;
+    float val_gate_pct;
+    float conv_gate_pct;
+    float sh_dead_pct;
+    float task_energy[P_ACT];
+    float loop_energy[L][P_ACT];
+    float loop_rho[L];
+    float exp_usage[E];
+};
+
+// ---------------- Engine ----------------
+struct Engine {
+    static constexpr int N_PARAMS = Layout::TOTAL;
+    StaticTables tables;
+
+    std::vector<float> params;
+    std::vector<float> ema_params;
+    std::vector<float> ref_params;
+    std::vector<float> grok_ema;
+    std::vector<float> opt_m;
+    std::vector<float> opt_v;
+
+    int opt_step = 0;
+    float lambda_l1 = 0.003f;
+    float target_active_frac = 0.45f;
+    float ponder_coef = 0.0f;
+
+    struct KVCache {
+        alignas(32) float qkv_prev[L][2][3 * D]; // 3-tap causal conv ring buffer (4.6 KB!)
+        alignas(32) float k_rot[L][H][MAX_T][DH];
+        alignas(32) float v_mat[L][H][MAX_T][DH];
+    };
+
+    int n_threads = 4;
+    std::vector<SampleWorkspace> ws;
+    std::vector<KVCache> kv_base_ws;
+    std::vector<KVCache> kv_ws;
+    std::vector<std::vector<float>> t_grads;
+
+    explicit Engine(uint32_t seed, int threads) : n_threads(std::max(1, threads)) {
+        params.assign(N_PARAMS, 0.0f);
+        ema_params.assign(N_PARAMS, 0.0f);
+        ref_params.assign(N_PARAMS, 0.0f);
+        grok_ema.assign(N_PARAMS, 0.0f);
+        opt_m.assign(N_PARAMS, 0.0f);
+        opt_v.assign(N_PARAMS, 0.0f);
+        ws.resize(n_threads);
+        kv_base_ws.resize(n_threads);
+        kv_ws.resize(n_threads);
+        t_grads.resize(n_threads, std::vector<float>(N_PARAMS, 0.0f));
+        init_params(seed);
+    }
+
+    void init_params(uint32_t seed) {
+        std::mt19937 rng(seed);
+        auto randn = [&](int off, int n, float std_v) {
+            std::normal_distribution<float> dist(0.0f, std_v);
+            for (int i = 0; i < n; ++i) params[off + i] = dist(rng);
+        };
+        auto randu = [&](int off, int n, float bound) {
+            std::uniform_real_distribution<float> dist(-bound, bound);
+            for (int i = 0; i < n; ++i) params[off + i] = dist(rng);
+        };
+        auto fill = [&](int off, int n, float v) {
+            std::fill_n(params.data() + off, n, v);
+        };
+
+        randn(Layout::tok_emb, V * D, 1.0f / std::sqrt(static_cast<float>(D)));
+        fill(Layout::norm1, L * D, 1.0f);
+        fill(Layout::norm2, L * D, 1.0f);
+        fill(Layout::norm_f, D, 1.0f);
+
+        randu(Layout::w_qkv, N_ATTN * 3 * D * D, 1.0f / std::sqrt(static_cast<float>(D)));
+        randu(Layout::w_proj, N_ATTN * D * D, 1.0f / std::sqrt(static_cast<float>(D)));
+        fill(Layout::conv_w0, 3 * D, 0.0f);
+        fill(Layout::conv_w1, 3 * D, 0.2f);
+        fill(Layout::conv_w2, 3 * D, 0.8f);
+        randu(Layout::conv_gate, D, 1.0f / std::sqrt(static_cast<float>(D)));
+        params[Layout::conv_loop_bias + 0] = 0.5f;
+        for (int l = 1; l < L; ++l) params[Layout::conv_loop_bias + l] = -0.3f;
+
+        fill(Layout::q_norm, N_ATTN * DH, 1.0f);
+        fill(Layout::k_norm, N_ATTN * DH, 1.0f);
+        fill(Layout::dot_loop_b, L * H, std::sqrt(static_cast<float>(DH)));
+        randn(Layout::dot_w, N_ATTN * H * D, 0.05f);
+        fill(Layout::dist_loop_b, L * H, 0.15f);
+        randn(Layout::dist_w, N_ATTN * H * D, 0.05f);
+        fill(Layout::log_alpha, N_ATTN * H, 0.15f);
+        fill(Layout::rel_bias, N_ATTN * H * MAX_T, 0.0f);
+        for (int i = 0; i < L * H; ++i) {
+            params[Layout::rho_loop_b + i * 3 + 0] =  0.7f; // Softmax (~60% smooth early Q/K alignment)
+            params[Layout::rho_loop_b + i * 3 + 1] = -0.4f; // Uncentered SparseReLU (~20%)
+            params[Layout::rho_loop_b + i * 3 + 2] = -0.4f; // Max-Centered SparseReLU (~20%)
+        }
+        randn(Layout::rho_w, N_ATTN * H * 2 * D, 0.08f);
+        fill(Layout::sparse_theta, L * H, 0.0f);
+        fill(Layout::sparse_margin, L * H, 0.5f);   // softplus(0.5)+0.1 ~= 1.07 margin below max_s
+        fill(Layout::sparse_quad, L * H, 0.0f);
+        randu(Layout::val_gate_w, N_ATTN * H * D, 1.0f / std::sqrt(static_cast<float>(D)));
+        fill(Layout::val_gate_b, N_ATTN * H, 1.0f);
+        fill(Layout::v_res_logit, L * H, -1.0f);    // per-head ResFormer value residual (~0.27 blend of V0)
+
+        randu(Layout::w1, E * D_EXP * D, 1.0f / std::sqrt(static_cast<float>(D)));
+        randu(Layout::w2, E * D_EXP * D, 1.0f / std::sqrt(static_cast<float>(D_EXP)));
+
+        fill(Layout::sh_tau, M, 0.05f);
+        fill(Layout::sh_gamma, M, 0.35f);
+        for (int i = 0; i < M; ++i) {
+            params[Layout::sh_omega + i] = 0.8f + 2.0f * (static_cast<float>(i) / static_cast<float>(M - 1));
+        }
+        fill(Layout::sh_kappa, M, 0.15f);
+
+        randu(Layout::act_router, P_ACT * D, 1.0f / std::sqrt(static_cast<float>(D)));
+        fill(Layout::act_bias, L * P_ACT, 0.60f);
+        randn(Layout::loop_emb, L * D, 0.05f);
+
+        randn(Layout::self_route_w, E * E, 0.08f);
+        for (int e = 0; e < E; ++e) params[Layout::self_route_w + e * E + e] += 0.6f;
+        fill(Layout::self_route_bias, L * E, 0.35f);
+
+        fill(Layout::halt_delta_scale, L, 1.5f);
+        fill(Layout::halt_bias, L, -2.2f);
+        fill(Layout::in_gate, L, 0.12f);
+        fill(Layout::loop_mix, L * L, 0.0f);
+
+        // mHC (n=2 Birkhoff doubly-stochastic hyper-connections)
+        fill(Layout::mhc_mix, L, -1.5f);       // ~0.18 cross-stream mixing at init
+        fill(Layout::mhc_pre, L, 1.0f);        // ~0.73 read from s0 (identity) + 0.27 s1 (scratchpad)
+        for (int l = 0; l < L; ++l) {
+            params[Layout::mhc_post + l * 2 + 0] = 0.0f;   // 2*sig(0)=1.0 write to s0
+            params[Layout::mhc_post + l * 2 + 1] = -0.5f;  // 2*sig(-0.5)~0.75 write to s1
+        }
+        fill(Layout::mhc_read, L, 0.5f);       // ~0.62 s0 + 0.38 s1 readout
+
+        // MTP-2 (training-only lookahead heads for y[t+1] and y[t+2])
+        randu(Layout::mtp1_v, MTP_R * D, 1.0f / std::sqrt(static_cast<float>(D)));
+        randn(Layout::mtp1_u, D * MTP_R, 0.02f);
+        randu(Layout::mtp2_v, MTP_R * D, 1.0f / std::sqrt(static_cast<float>(D)));
+        randn(Layout::mtp2_u, D * MTP_R, 0.02f);
+
+        ema_params = params;
+    }
+
+    // Forward pass for ONE sample (length T), writing full tape for backward or diagnostics
+    void forward_sample(const int32_t* x_ids, int T, SampleWorkspace& w,
+                        float& out_l1, float& out_af, float& out_depth,
+                        const float* P_override = nullptr,
+                        const uint8_t* mask = nullptr) const {
+        const float* P = P_override ? P_override : params.data();
+        const float* tok_emb = P + Layout::tok_emb;
+        for (int t = 0; t < T; ++t) {
+            int id = x_ids[t];
+            std::memcpy(w.x0[t], tok_emb + id * D, sizeof(float) * D);
+            std::memset(w.h_final[t], 0, sizeof(float) * D);
+        }
+
+        // Precompute loop-invariant log_alpha [N_ATTN][H]
+        float alpha_log[N_ATTN][H];
+        for (int b = 0; b < N_ATTN; ++b)
+            for (int h = 0; h < H; ++h)
+                alpha_log[b][h] = fast_softplus(P[Layout::log_alpha + b * H + h]);
+
+        float survival[MAX_T];
+        float exp_depth[MAX_T];
+        for (int t = 0; t < T; ++t) {
+            survival[t] = 1.0f;
+            exp_depth[t] = 0.0f;
+        }
+
+        // mHC (n=2) parallel residual streams: s0 = identity stream, s1 = scratchpad/carry stream!
+        alignas(32) float s0[MAX_T][D], s1[MAX_T][D], h_cur[MAX_T][D];
+        for (int t = 0; t < T; ++t) {
+            std::memcpy(s0[t], w.x0[t], sizeof(float) * D);
+            std::memset(s1[t], 0, sizeof(float) * D);
+            std::memcpy(h_cur[t], w.x0[t], sizeof(float) * D);
+        }
+
+        float l1_acc = 0.0f;
+        float af_acc = 0.0f;
+
+        // Precompute softplus(sh_kappa) once
+        float kap_sp[M];
+        for (int m = 0; m < M; ++m) kap_sp[m] = fast_softplus(P[Layout::sh_kappa + m]);
+
+        for (int l = 0; l < L; ++l) {
+            LoopTape& tp = w.tape[l];
+            float ig = P[Layout::in_gate + l];
+            float p_pre = fast_sigmoid(P[Layout::mhc_pre + l]);
+            const float* n1_w = P + Layout::norm1 + l * D;
+            const float* n2_w = P + Layout::norm2 + l * D;
+            __m256 vig = _mm256_set1_ps(ig);
+            __m256 vp0 = _mm256_set1_ps(p_pre);
+            __m256 vp1 = _mm256_set1_ps(1.0f - p_pre);
+            for (int t = 0; t < T; ++t) {
+                std::memcpy(tp.h_prev[t], h_cur[t], sizeof(float) * D);
+                std::memcpy(tp.s0_in[t], s0[t], sizeof(float) * D);
+                std::memcpy(tp.s1_in[t], s1[t], sizeof(float) * D);
+                for (int i = 0; i < D; i += 8) {
+                    __m256 h_st = _mm256_fmadd_ps(vp0, _mm256_loadu_ps(s0[t] + i),
+                                  _mm256_mul_ps(vp1, _mm256_loadu_ps(s1[t] + i)));
+                    _mm256_storeu_ps(tp.h_in[t] + i, _mm256_fmadd_ps(vig, _mm256_loadu_ps(w.x0[t] + i), h_st));
+                }
+                rmsnorm_fwd32(tp.h_in[t], n1_w, tp.n1_out[t], tp.n1_inv[t]);
+            }
+
+            // ---- Dynamic Per-Input & Per-Loop LearnedKernelAttention (2 Alternating Blocks, DH=16) ----
+            const int blk = l & 1; // 0 = Local/Prev-Token block (l=0,2,4), 1 = Global Induction/Copy block (l=1,3,5)
+            const float* w_qkv = P + Layout::w_qkv + blk * (3 * D * D);
+            const float* cw0 = P + Layout::conv_w0;
+            const float* cw1 = P + Layout::conv_w1;
+            const float* cw2 = P + Layout::conv_w2;
+            const float* cg_w = P + Layout::conv_gate;
+            float cg_b = P[Layout::conv_loop_bias + l];
+
+            // 4-token register-blocked SGEMM for QKV projection!
+            gemm_nt_d32(&tp.n1_out[0][0], D, w_qkv, &tp.qkv_raw[0][0], 3 * D, T, 3 * D);
+
+            for (int t = 0; t < T; ++t) {
+                float cg = fast_sigmoid(dot32(cg_w, tp.n1_out[t]) + cg_b);
+                tp.c_gate[t] = cg;
+                float om_cg = 1.0f - cg;
+                __m256 vcg = _mm256_set1_ps(cg);
+                __m256 vom = _mm256_set1_ps(om_cg);
+                alignas(32) float qkv_v[3 * D];
+                for (int r = 0; r < 3 * D; r += 8) {
+                    __m256 raw0 = _mm256_loadu_ps(tp.qkv_raw[t] + r);
+                    __m256 cv = _mm256_mul_ps(raw0, _mm256_loadu_ps(cw2 + r));
+                    if (t >= 1) cv = _mm256_fmadd_ps(_mm256_loadu_ps(tp.qkv_raw[t - 1] + r), _mm256_loadu_ps(cw1 + r), cv);
+                    if (t >= 2) cv = _mm256_fmadd_ps(_mm256_loadu_ps(tp.qkv_raw[t - 2] + r), _mm256_loadu_ps(cw0 + r), cv);
+                    _mm256_storeu_ps(tp.qkv_c[t] + r, cv);
+                    _mm256_storeu_ps(qkv_v + r, _mm256_fmadd_ps(vcg, cv, _mm256_mul_ps(vom, raw0)));
+                }
+                for (int h = 0; h < H; ++h) {
+                    std::memcpy(tp.q_raw[h][t], qkv_v + h * DH, sizeof(float) * DH);
+                    std::memcpy(tp.k_raw[h][t], qkv_v + D + h * DH, sizeof(float) * DH);
+                    std::memcpy(tp.v_raw[h][t], qkv_v + 2 * D + h * DH, sizeof(float) * DH);
+                }
+            }
+
+            // Per-Head ResFormer Value Residual: blend Loop 0 raw values V^(0) into V^(l)
+            if (l == 0) {
+                for (int h = 0; h < H; ++h)
+                    for (int t = 0; t < T; ++t)
+                        std::memcpy(tp.v_mat[h][t], tp.v_raw[h][t], sizeof(float) * DH);
+            } else {
+                for (int h = 0; h < H; ++h) {
+                    float vr = fast_sigmoid(P[Layout::v_res_logit + l * H + h]);
+                    __m256 vvr = _mm256_set1_ps(vr);
+                    __m256 vom = _mm256_set1_ps(1.0f - vr);
+                    for (int t = 0; t < T; ++t)
+                        for (int k = 0; k < DH; k += 8)
+                            _mm256_storeu_ps(tp.v_mat[h][t] + k,
+                                _mm256_fmadd_ps(vvr, _mm256_loadu_ps(w.tape[0].v_mat[h][t] + k),
+                                                _mm256_mul_ps(vom, _mm256_loadu_ps(tp.v_raw[h][t] + k))));
+                }
+            }
+
+            // QK-RMSNorm + RoPE (DH=16 -> 8 RoPE frequency pairs!)
+            const float* qn_w = P + Layout::q_norm + blk * DH;
+            const float* kn_w = P + Layout::k_norm + blk * DH;
+            for (int h = 0; h < H; ++h) {
+                for (int t = 0; t < T; ++t) {
+                    alignas(32) float qn[DH], kn[DH];
+                    rmsnorm_fwd16(tp.q_raw[h][t], qn_w, qn, tp.q_inv[h][t]);
+                    rmsnorm_fwd16(tp.k_raw[h][t], kn_w, kn, tp.k_inv[h][t]);
+                    for (int p = 0; p < DH / 2; ++p) {
+                        float cs = tables.rope_cos[t][p], sn = tables.rope_sin[t][p];
+                        tp.q_rot[h][t][2 * p]     = qn[2 * p] * cs - qn[2 * p + 1] * sn;
+                        tp.q_rot[h][t][2 * p + 1] = qn[2 * p] * sn + qn[2 * p + 1] * cs;
+                        tp.k_rot[h][t][2 * p]     = kn[2 * p] * cs - kn[2 * p + 1] * sn;
+                        tp.k_rot[h][t][2 * p + 1] = kn[2 * p] * sn + kn[2 * p + 1] * cs;
+                    }
+                }
+            }
+
+            // Dynamic per-input & per-loop 3-kernel attention (Softmax + SparseReLU + MaxCenteredSparse)
+            const float* rel_b = P + Layout::rel_bias + blk * (H * MAX_T);
+            const float* sp_th = P + Layout::sparse_theta + l * H;
+            const float* sp_mg = P + Layout::sparse_margin + l * H;
+            const float* sp_qd = P + Layout::sparse_quad + l * H;
+            const float* dot_lb = P + Layout::dot_loop_b + l * H;
+            const float* dist_lb = P + Layout::dist_loop_b + l * H;
+            const float* rho_lb = P + Layout::rho_loop_b + l * H * 3;
+            const float* dot_w = P + Layout::dot_w + blk * (H * D);
+            const float* dist_w = P + Layout::dist_w + blk * (H * D);
+            const float* rho_w = P + Layout::rho_w + blk * (H * 2 * D);
+            for (int t = 0; t < T; ++t) std::memset(tp.attn_v[t], 0, sizeof(float) * D);
+
+            alignas(32) float sc_row[MAX_T];
+            const __m256 v_zero = _mm256_setzero_ps();
+            for (int h = 0; h < H; ++h) {
+                float aq_h = fast_sigmoid(sp_qd[h]);
+                float one_m_aq_h = 1.0f - aq_h;
+                float margin_h = fast_softplus(sp_mg[h]) + 0.1f;
+                __m256 v_spth = _mm256_set1_ps(sp_th[h]);
+                __m256 v_aq = _mm256_set1_ps(aq_h);
+                __m256 v_omaq = _mm256_set1_ps(one_m_aq_h);
+                const float* rbh = rel_b + h * MAX_T;
+                const float* rlb_h = rho_lb + h * 3;
+                const float* rw_h1 = rho_w + (h * 2 + 0) * D;
+                const float* rw_h2 = rho_w + (h * 2 + 1) * D;
+
+                for (int i = 0; i < T; ++i) {
+                    float dot_v = dot_lb[h] + dot32(dot_w + h * D, tp.n1_out[i]);
+                    float dist_p = dist_lb[h] + dot32(dist_w + h * D, tp.n1_out[i]);
+                    float ds = fast_softplus(dist_p);
+                    // 3-way attention kernel router: [Softmax, SparseReLU, MaxCenteredSparse]
+                    float z0 = rlb_h[0];
+                    float z1 = rlb_h[1] + dot32(rw_h1, tp.n1_out[i]);
+                    float z2 = rlb_h[2] + dot32(rw_h2, tp.n1_out[i]);
+                    float zm = std::max(z0, std::max(z1, z2));
+                    float e0 = fast_exp(z0 - zm), e1 = fast_exp(z1 - zm), e2 = fast_exp(z2 - zm);
+                    float inv_ez = 1.0f / (e0 + e1 + e2);
+                    float w0 = e0 * inv_ez, w1 = e1 * inv_ez, w2 = e2 * inv_ez;
+
+                    tp.dyn_dot[h][i] = dot_v;
+                    tp.dyn_dist_pre[h][i] = dist_p;
+                    tp.dyn_kw[h][i][0] = w0;
+                    tp.dyn_kw[h][i][1] = w1;
+                    tp.dyn_kw[h][i][2] = w2;
+
+                    float dot_c = (dot_v + ds * (2.0f * INV_SQRT_DH)) * INV_SQRT_DH;
+                    float dist_b = -2.0f * ds;
+                    float temp = (1.0f + alpha_log[blk][h] * tables.log_pos[i]) * INV_SQRT_DH;
+                    float qk_s = dot_c * temp;
+                    float db_t = dist_b * temp;
+                    __m256 qi0 = _mm256_loadu_ps(tp.q_rot[h][i]);
+                    __m256 qi1 = _mm256_loadu_ps(tp.q_rot[h][i] + 8);
+                    float max_tok = -1e30f;
+                    int arg_max = 0;
+
+                    // 4-key unrolled DH=16 QK dot products
+                    int j = 0;
+                    for (; j + 4 <= i + 1; j += 4) {
+                        __m256 p0 = _mm256_fmadd_ps(qi1, _mm256_loadu_ps(tp.k_rot[h][j + 0] + 8), _mm256_mul_ps(qi0, _mm256_loadu_ps(tp.k_rot[h][j + 0])));
+                        __m256 p1 = _mm256_fmadd_ps(qi1, _mm256_loadu_ps(tp.k_rot[h][j + 1] + 8), _mm256_mul_ps(qi0, _mm256_loadu_ps(tp.k_rot[h][j + 1])));
+                        __m256 p2 = _mm256_fmadd_ps(qi1, _mm256_loadu_ps(tp.k_rot[h][j + 2] + 8), _mm256_mul_ps(qi0, _mm256_loadu_ps(tp.k_rot[h][j + 2])));
+                        __m256 p3 = _mm256_fmadd_ps(qi1, _mm256_loadu_ps(tp.k_rot[h][j + 3] + 8), _mm256_mul_ps(qi0, _mm256_loadu_ps(tp.k_rot[h][j + 3])));
+                        __m256 tt = _mm256_hadd_ps(_mm256_hadd_ps(p0, p1), _mm256_hadd_ps(p2, p3));
+                        __m128 qk4 = _mm_add_ps(_mm256_castps256_ps128(tt), _mm256_extractf128_ps(tt, 1));
+                        alignas(16) float fq[4];
+                        _mm_store_ps(fq, qk4);
+                        for (int q = 0; q < 4; ++q) {
+                            float sc = fq[q] * qk_s + db_t + rbh[i - (j + q)];
+                            sc_row[j + q] = sc;
+                            if (sc > max_tok) { max_tok = sc; arg_max = j + q; }
+                        }
+                    }
+                    for (; j <= i; ++j) {
+                        float qk = dot16(tp.q_rot[h][i], tp.k_rot[h][j]);
+                        float sc = qk * qk_s + db_t + rbh[i - j];
+                        sc_row[j] = sc;
+                        if (sc > max_tok) { max_tok = sc; arg_max = j; }
+                    }
+
+                    float mc_shift = margin_h - max_tok;
+
+                    float* psm_row = w.attn_psm(l, h, i, T);
+                    float* rsp_row = w.attn_rsp(l, h, i, T);
+                    float* psp_row = w.attn_psp(l, h, i, T);
+                    float* rmc_row = w.attn_rmc(l, h, i, T);
+                    float* pmc_row = w.attn_pmc(l, h, i, T);
+
+                    j = 0;
+                    __m256 vmax = _mm256_set1_ps(max_tok);
+                    __m256 vmcsh = _mm256_set1_ps(mc_shift);
+                    __m256 vsm_sum = v_zero, vsp_sum = v_zero, vmc_sum = v_zero;
+                    for (; j + 8 <= i + 1; j += 8) {
+                        __m256 sc = _mm256_loadu_ps(sc_row + j);
+                        __m256 ex = fast_exp8(_mm256_sub_ps(sc, vmax));
+                        _mm256_storeu_ps(psm_row + j, ex);
+                        vsm_sum = _mm256_add_ps(vsm_sum, ex);
+
+                        __m256 rs = _mm256_max_ps(v_zero, _mm256_sub_ps(sc, v_spth));
+                        _mm256_storeu_ps(rsp_row + j, rs);
+                        __m256 raw = _mm256_mul_ps(rs, _mm256_fmadd_ps(v_aq, rs, v_omaq));
+                        _mm256_storeu_ps(psp_row + j, raw);
+                        vsp_sum = _mm256_add_ps(vsp_sum, raw);
+
+                        __m256 rc = _mm256_max_ps(v_zero, _mm256_add_ps(sc, vmcsh));
+                        _mm256_storeu_ps(rmc_row + j, rc);
+                        __m256 raw_c = _mm256_mul_ps(rc, _mm256_fmadd_ps(v_aq, rc, v_omaq));
+                        _mm256_storeu_ps(pmc_row + j, raw_c);
+                        vmc_sum = _mm256_add_ps(vmc_sum, raw_c);
+                    }
+                    float sm_sum = hsum256(vsm_sum);
+                    float sp_sum = hsum256(vsp_sum);
+                    float mc_sum = hsum256(vmc_sum);
+                    for (; j <= i; ++j) {
+                        float sc = sc_row[j];
+                        float ex = fast_exp(sc - max_tok);
+                        psm_row[j] = ex;
+                        sm_sum += ex;
+
+                        float rs = sc - sp_th[h];
+                        rs = rs > 0.0f ? rs : 0.0f;
+                        rsp_row[j] = rs;
+                        float raw = rs * (one_m_aq_h + aq_h * rs);
+                        psp_row[j] = raw;
+                        sp_sum += raw;
+
+                        float rc = sc + mc_shift;
+                        rc = rc > 0.0f ? rc : 0.0f;
+                        rmc_row[j] = rc;
+                        float raw_c = rc * (one_m_aq_h + aq_h * rc);
+                        pmc_row[j] = raw_c;
+                        mc_sum += raw_c;
+                    }
+
+                    float inv_sm = 1.0f / sm_sum;
+                    float inv_sp = 1.0f / (sp_sum + 1e-6f);
+                    float inv_mc = 1.0f / (mc_sum + 1e-6f);
+                    tp.sp_sum[h][i] = sp_sum;
+                    tp.mc_sum[h][i] = mc_sum;
+                    tp.max_tok[h][i] = max_tok;
+                    tp.arg_max[h][i] = static_cast<int16_t>(arg_max);
+
+                    __m256 v_acc0 = v_zero, v_acc1 = v_zero;
+                    for (int jj = 0; jj <= i; ++jj) {
+                        float psm = psm_row[jj] * inv_sm;
+                        float psp = psp_row[jj] * inv_sp;
+                        float pmc = pmc_row[jj] * inv_mc;
+                        psm_row[jj] = psm;
+                        psp_row[jj] = psp;
+                        pmc_row[jj] = pmc;
+                        __m256 va = _mm256_set1_ps(w0 * psm + w1 * psp + w2 * pmc);
+                        v_acc0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(tp.v_mat[h][jj]), v_acc0);
+                        v_acc1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(tp.v_mat[h][jj] + 8), v_acc1);
+                    }
+                    _mm256_storeu_ps(tp.attn_v[i] + h * DH, v_acc0);
+                    _mm256_storeu_ps(tp.attn_v[i] + h * DH + 8, v_acc1);
+                }
+            }
+
+            // Per-head scalar val_gate + 4-token SGEMM w_proj + residual
+            const float* vg_w = P + Layout::val_gate_w + blk * (H * D);
+            const float* vg_b = P + Layout::val_gate_b + blk * H;
+            const float* w_proj = P + Layout::w_proj + blk * (D * D);
+            for (int t = 0; t < T; ++t) {
+                for (int h = 0; h < H; ++h) {
+                    float vg = fast_sigmoid(dot32(vg_w + h * D, tp.n1_out[t]) + vg_b[h]);
+                    tp.v_gate[t][h] = vg;
+                    __m256 vvg = _mm256_set1_ps(vg);
+                    _mm256_storeu_ps(w.gated_buf[t] + h * DH,     _mm256_mul_ps(_mm256_loadu_ps(tp.attn_v[t] + h * DH), vvg));
+                    _mm256_storeu_ps(w.gated_buf[t] + h * DH + 8, _mm256_mul_ps(_mm256_loadu_ps(tp.attn_v[t] + h * DH + 8), vvg));
+                }
+            }
+            alignas(32) float proj_all[MAX_T][D];
+            gemm_nt_d32(&w.gated_buf[0][0], D, w_proj, &proj_all[0][0], D, T, D);
+            __m256 vrs = _mm256_set1_ps(RES_SCALE);
+            for (int t = 0; t < T; ++t) {
+                for (int i = 0; i < D; i += 8) {
+                    _mm256_storeu_ps(tp.h_mid[t] + i,
+                        _mm256_fmadd_ps(vrs, _mm256_loadu_ps(proj_all[t] + i), _mm256_loadu_ps(tp.h_in[t] + i)));
+                }
+                rmsnorm_fwd32(tp.h_mid[t], n2_w, tp.x_norm[t], tp.n2_inv[t]);
+            }
+
+            // ---- Self-Routing Micro-MoE + 4-token SGEMM w1 + 8-wide AVX2 DynAct3 + 2-token SGEMM w2 ----
+            const float* w1 = P + Layout::w1;
+            const float* w2 = P + Layout::w2;
+            const float* tau = P + Layout::sh_tau;
+            const float* gam = P + Layout::sh_gamma;
+            const float* omg = P + Layout::sh_omega;
+            const float* ar_w = P + Layout::act_router;
+            const float* ar_b = P + Layout::act_bias + l * P_ACT;
+            const float* lemb = P + Layout::loop_emb + l * D;
+            const float* sr_w = P + Layout::self_route_w;
+            const float* sr_b = P + Layout::self_route_bias + l * E;
+
+            const __m256 v_one  = _mm256_set1_ps(1.0f);
+            const __m256 v_four = _mm256_set1_ps(4.0f);
+            const __m256 v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+
+            // For l < L-1, all experts are needed for neuron_energy -> run single fast 4-token SGEMM for all M=192 rows!
+            if (l < L - 1) {
+                gemm_nt_d32(&tp.x_norm[0][0], D, w1, &tp.z_pre[0][0], M, T, M);
+            }
+
+            for (int t = 0; t < T; ++t) {
+                alignas(32) float x_cond[D];
+                for (int i = 0; i < D; i += 8) {
+                    _mm256_storeu_ps(x_cond + i,
+                        _mm256_add_ps(_mm256_loadu_ps(tp.x_norm[t] + i), _mm256_loadu_ps(lemb + i)));
+                }
+                for (int p = 0; p < P_ACT; ++p) {
+                    float ap = dot32(ar_w + p * D, x_cond) + ar_b[p];
+                    tp.act_pre[t][p] = ap;
+                    tp.w_act[t][p] = (ap > 0.0f ? ap : 0.0f) * INV_SQRT_3;
+                }
+                float w0 = tp.w_act[t][0], w1a = tp.w_act[t][1], w2a = tp.w_act[t][2];
+                __m256 vw0 = _mm256_set1_ps(w0), vw1 = _mm256_set1_ps(w1a), vw2 = _mm256_set1_ps(w2a);
+
+                if (l > 0) {
+                    const float* src_e = w.tape[l - 1].neuron_energy[t];
+                    for (int e = 0; e < E; ++e) {
+                        float gp = sr_b[e];
+                        for (int j = 0; j < E; ++j) gp += src_e[j] * sr_w[j * E + e];
+                        tp.gates_pre[t][e] = gp;
+                        float g = gp > 0.0f ? gp : 0.0f;
+                        tp.gates[t][e] = g;
+                        l1_acc += g;
+                        if (g > 0.0f) af_acc += 1.0f;
+                    }
+                }
+
+                __m256 xn0 = _mm256_loadu_ps(tp.x_norm[t]);
+                __m256 xn1 = _mm256_loadu_ps(tp.x_norm[t] + 8);
+                __m256 xn2 = _mm256_loadu_ps(tp.x_norm[t] + 16);
+                __m256 xn3 = _mm256_loadu_ps(tp.x_norm[t] + 24);
+
+                for (int e = 0; e < E; ++e) {
+                    int base = e * D_EXP;
+                    if (l == L - 1) {
+                        if (tp.gates[t][e] == 0.0f) {
+                            std::memset(tp.z_act[t] + base, 0, sizeof(float) * D_EXP);
+                            tp.neuron_energy[t][e] = 0.0f;
+                            continue;
+                        }
+                        for (int k = 0; k < D_EXP; k += 4) {
+                            dot32_4rows(w1 + (base + k) * D, xn0, xn1, xn2, xn3, tp.z_pre[t] + base + k);
+                        }
+                    }
+                    __m256 vesum = v_zero;
+                    for (int k = 0; k < D_EXP; k += 8) {
+                        int m = base + k;
+                        __m256 vz = _mm256_loadu_ps(tp.z_pre[t] + m);
+                        __m256 vr = _mm256_max_ps(v_zero, _mm256_sub_ps(vz, _mm256_loadu_ps(tau + m)));
+                        __m256 vrc = _mm256_min_ps(vr, v_four);
+                        __m256 vsn, vcs;
+                        fast_sincos8(_mm256_mul_ps(_mm256_loadu_ps(omg + m), vz), vsn, vcs);
+                        __m256 vinner = _mm256_fmadd_ps(_mm256_loadu_ps(gam + m), vsn,
+                                        _mm256_fmadd_ps(_mm256_loadu_ps(kap_sp + m), vrc, v_one));
+                        __m256 vp0 = _mm256_mul_ps(vr, vinner);
+
+                        __m256 vsig = fast_sigmoid8(vz);
+                        _mm256_storeu_ps(tp.sig_z[t] + m, vsig);
+                        __m256 vp1 = _mm256_mul_ps(vz, vsig);
+
+                        __m256 vp1_swap = _mm256_permute_ps(vp1, 0xB1);
+                        __m256 vp2 = _mm256_mul_ps(vz, vp1_swap);
+
+                        __m256 vza = _mm256_fmadd_ps(vw0, vp0, _mm256_fmadd_ps(vw1, vp1, _mm256_mul_ps(vw2, vp2)));
+                        _mm256_storeu_ps(tp.z_act[t] + m, vza);
+                        vesum = _mm256_add_ps(vesum, _mm256_and_ps(vza, v_abs_mask));
+                    }
+                    tp.neuron_energy[t][e] = hsum256(vesum) * (1.0f / static_cast<float>(D_EXP));
+                }
+
+                if (l == 0) {
+                    const float* src_e = tp.neuron_energy[t];
+                    for (int e = 0; e < E; ++e) {
+                        float gp = sr_b[e];
+                        for (int j = 0; j < E; ++j) gp += src_e[j] * sr_w[j * E + e];
+                        tp.gates_pre[t][e] = gp;
+                        float g = gp > 0.0f ? gp : 0.0f;
+                        tp.gates[t][e] = g;
+                        l1_acc += g;
+                        if (g > 0.0f) af_acc += 1.0f;
+                    }
+                }
+
+                for (int e = 0; e < E; ++e) {
+                    float g = tp.gates[t][e];
+                    int base = e * D_EXP;
+                    if (g == 0.0f) {
+                        std::memset(tp.z_gated[t] + base, 0, sizeof(float) * D_EXP);
+                    } else {
+                        __m256 vg = _mm256_set1_ps(g);
+                        for (int k = 0; k < D_EXP; k += 8) {
+                            _mm256_storeu_ps(tp.z_gated[t] + base + k,
+                                _mm256_mul_ps(_mm256_loadu_ps(tp.z_act[t] + base + k), vg));
+                        }
+                    }
+                }
+            }
+
+            // Expert-block-sparse 2-token AVX2 SGEMM for MoE down-projection w2!
+            alignas(32) float moe_all[MAX_T][D];
+            moe_w2_fwd_sparse(&tp.z_gated[0][0], tp.gates, w2, moe_all, T);
+
+            __m256 vms = _mm256_set1_ps(RES_SCALE * INV_SQRT_E);
+            float a_mix = fast_sigmoid(P[Layout::mhc_mix + l]);
+            float g0_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 0]);
+            float g1_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 1]);
+            float r_rd  = fast_sigmoid(P[Layout::mhc_read + l]);
+            __m256 vam = _mm256_set1_ps(a_mix), vom_a = _mm256_set1_ps(1.0f - a_mix);
+            __m256 vg0 = _mm256_set1_ps(g0_p),  vg1   = _mm256_set1_ps(g1_p);
+            __m256 vrd = _mm256_set1_ps(r_rd),  vom_r = _mm256_set1_ps(1.0f - r_rd);
+
+            for (int t = 0; t < T; ++t) {
+                for (int q = 0; q < 4; ++q) {
+                    int off = q * 8;
+                    __m256 h_blk = _mm256_fmadd_ps(vms, _mm256_loadu_ps(moe_all[t] + off), _mm256_loadu_ps(tp.h_mid[t] + off));
+                    __m256 dlt   = _mm256_sub_ps(h_blk, _mm256_loadu_ps(tp.h_in[t] + off));
+                    _mm256_storeu_ps(tp.blk_delta[t] + off, dlt);
+
+                    __m256 vs0 = _mm256_loadu_ps(s0[t] + off);
+                    __m256 vs1 = _mm256_loadu_ps(s1[t] + off);
+                    __m256 ns0 = _mm256_fmadd_ps(vg0, dlt, _mm256_fmadd_ps(vom_a, vs0, _mm256_mul_ps(vam, vs1)));
+                    __m256 ns1 = _mm256_fmadd_ps(vg1, dlt, _mm256_fmadd_ps(vam,   vs0, _mm256_mul_ps(vom_a, vs1)));
+                    _mm256_storeu_ps(s0[t] + off, ns0);
+                    _mm256_storeu_ps(s1[t] + off, ns1);
+                    _mm256_storeu_ps(tp.s0_out[t] + off, ns0);
+                    _mm256_storeu_ps(tp.s1_out[t] + off, ns1);
+                    _mm256_storeu_ps(tp.h_cand[t] + off, _mm256_fmadd_ps(vrd, ns0, _mm256_mul_ps(vom_r, ns1)));
+                }
+            }
+
+            // Cross-loop skip mixing
+            if (l == 0) {
+                tp.mix_w[0] = 1.0f;
+                for (int t = 0; t < T; ++t) std::memcpy(tp.h_out_l[t], tp.h_cand[t], sizeof(float) * D);
+            } else {
+                const float* lm = P + Layout::loop_mix + l * L;
+                float mx = -1e30f;
+                for (int j = 0; j <= l; ++j) if (lm[j] > mx) mx = lm[j];
+                float sm = 0.0f;
+                for (int j = 0; j <= l; ++j) { tp.mix_w[j] = fast_exp(lm[j] - mx); sm += tp.mix_w[j]; }
+                for (int j = 0; j <= l; ++j) tp.mix_w[j] /= sm;
+                for (int t = 0; t < T; ++t) {
+                    __m256 o0 = v_zero, o1 = v_zero, o2 = v_zero, o3 = v_zero;
+                    for (int j = 0; j <= l; ++j) {
+                        __m256 mw = _mm256_set1_ps(tp.mix_w[j]);
+                        const float* hc = w.tape[j].h_cand[t];
+                        o0 = _mm256_fmadd_ps(mw, _mm256_loadu_ps(hc),      o0);
+                        o1 = _mm256_fmadd_ps(mw, _mm256_loadu_ps(hc + 8),  o1);
+                        o2 = _mm256_fmadd_ps(mw, _mm256_loadu_ps(hc + 16), o2);
+                        o3 = _mm256_fmadd_ps(mw, _mm256_loadu_ps(hc + 24), o3);
+                    }
+                    _mm256_storeu_ps(tp.h_out_l[t],      o0);
+                    _mm256_storeu_ps(tp.h_out_l[t] + 8,  o1);
+                    _mm256_storeu_ps(tp.h_out_l[t] + 16, o2);
+                    _mm256_storeu_ps(tp.h_out_l[t] + 24, o3);
+                }
+            }
+
+            // Fixed-point state-delta halting
+            float hb = P[Layout::halt_bias + l];
+            float hs = fast_softplus(P[Layout::halt_delta_scale + l]);
+            for (int t = 0; t < T; ++t) {
+                tp.survival_before[t] = survival[t];
+                float w_ex;
+                if (l < L - 1) {
+                    __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(tp.h_out_l[t]),      _mm256_loadu_ps(tp.h_prev[t]));
+                    __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(tp.h_out_l[t] + 8),  _mm256_loadu_ps(tp.h_prev[t] + 8));
+                    __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(tp.h_out_l[t] + 16), _mm256_loadu_ps(tp.h_prev[t] + 16));
+                    __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(tp.h_out_l[t] + 24), _mm256_loadu_ps(tp.h_prev[t] + 24));
+                    float d2s = hsum256(_mm256_add_ps(_mm256_fmadd_ps(d2, d2, _mm256_mul_ps(d0, d0)),
+                                                      _mm256_fmadd_ps(d3, d3, _mm256_mul_ps(d1, d1))));
+                    float sd = std::sqrt(d2s * (1.0f / 32.0f) + 1e-6f);
+                    tp.state_delta[t] = sd;
+                    float ph = fast_sigmoid(hb - hs * sd);
+                    tp.p_halt[t] = ph;
+                    w_ex = survival[t] * ph;
+                    survival[t] *= (1.0f - ph);
+                } else {
+                    tp.state_delta[t] = 0.0f;
+                    tp.p_halt[t] = 1.0f;
+                    w_ex = survival[t];
+                }
+                tp.w_exit[t] = w_ex;
+                axpy32(w.h_final[t], tp.h_out_l[t], w_ex);
+                exp_depth[t] += static_cast<float>(l + 1) * w_ex;
+                std::memcpy(h_cur[t], tp.h_out_l[t], sizeof(float) * D);
+            }
+        }
+
+        // Final RMSNorm + Tied Output Logits (skip unmasked tokens during training/eval -> 70% speedup!)
+        for (int t = 0; t < T; ++t) {
+            if (mask != nullptr && !mask[t]) continue;
+            rmsnorm_fwd32(w.h_final[t], P + Layout::norm_f, w.norm_f_out[t], w.nf_inv[t]);
+            __m256 nf0 = _mm256_loadu_ps(w.norm_f_out[t]);
+            __m256 nf1 = _mm256_loadu_ps(w.norm_f_out[t] + 8);
+            __m256 nf2 = _mm256_loadu_ps(w.norm_f_out[t] + 16);
+            __m256 nf3 = _mm256_loadu_ps(w.norm_f_out[t] + 24);
+            int v = 0;
+            for (; v + 4 <= V; v += 4) dot32_4rows(tok_emb + v * D, nf0, nf1, nf2, nf3, w.logits[t] + v);
+            for (; v < V; ++v) w.logits[t][v] = dot32(tok_emb + v * D, w.norm_f_out[t]);
+        }
+
+        float denom = static_cast<float>(L * T * E);
+        out_l1 = l1_acc / denom;
+        out_af = af_acc / denom;
+        float d_sum = 0.0f;
+        for (int t = 0; t < T; ++t) d_sum += exp_depth[t];
+        out_depth = d_sum / static_cast<float>(T);
+    }
+
+    // Exact Backward pass for ONE sample, accumulating into thread-local grad buffer G
+    float backward_sample(const int32_t* x_ids, const int32_t* y_ids, const uint8_t* mask,
+                          int T, float inv_batch_mask, float inv_B, SampleWorkspace& w, float* G) const {
+        const float* P = params.data();
+        const float* tok_emb = P + Layout::tok_emb;
+        float* g_tok_emb = G + Layout::tok_emb;
+
+        // 1. Cross-entropy loss + d_logits + token confidence (AVX2 register-blocked)
+        float ce_sum = 0.0f;
+        for (int t = 0; t < T; ++t) {
+            std::memset(w.dh_out[t], 0, sizeof(float) * D);
+            if (!mask[t]) {
+                w.tok_conf[t] = 0.25f;
+                continue;
+            }
+            float mx = -1e30f;
+            for (int v = 0; v < V; ++v) if (w.logits[t][v] > mx) mx = w.logits[t][v];
+            __m256 vmx = _mm256_set1_ps(mx), vsm = _mm256_setzero_ps();
+            int v = 0;
+            for (; v + 8 <= V; v += 8) {
+                __m256 ex = fast_exp8(_mm256_sub_ps(_mm256_loadu_ps(w.logits[t] + v), vmx));
+                _mm256_storeu_ps(w.probs[t] + v, ex);
+                vsm = _mm256_add_ps(vsm, ex);
+            }
+            float sm = hsum256(vsm);
+            for (; v < V; ++v) { w.probs[t][v] = fast_exp(w.logits[t][v] - mx); sm += w.probs[t][v]; }
+            float inv_s = 1.0f / sm;
+            int tgt = y_ids[t];
+            float p_true = w.probs[t][tgt] * inv_s;
+            w.tok_conf[t] = p_true;
+            ce_sum -= std::log(std::max(p_true, 1e-9f));
+
+            float lse = mx + std::log(std::max(sm, 1e-9f));
+            float eff_w;
+            float d_zloss = 0.0f;
+            if (inv_batch_mask < 0.0f) {
+                eff_w = inv_batch_mask * p_true;
+            } else {
+                // Label-Free Smooth Confidence-Capped CE: full 1.0x below 0.80, tapers smoothly to 0.0 at 0.95!
+                float conf_w = (p_true <= 0.80f) ? 1.0f : ((p_true >= 0.95f) ? 0.0f : (0.95f - p_true) * (1.0f / 0.15f));
+                eff_w = inv_batch_mask * conf_w;
+                // Universal Z-Loss (1e-4 * lse^2): keeps tied tok_emb logit norms bounded & geometry crisp!
+                d_zloss = 2.0e-4f * lse * inv_batch_mask;
+            }
+            __m256 nf0 = _mm256_loadu_ps(w.norm_f_out[t]);
+            __m256 nf1 = _mm256_loadu_ps(w.norm_f_out[t] + 8);
+            __m256 nf2 = _mm256_loadu_ps(w.norm_f_out[t] + 16);
+            __m256 nf3 = _mm256_loadu_ps(w.norm_f_out[t] + 24);
+            __m256 dn0 = _mm256_setzero_ps(), dn1 = _mm256_setzero_ps(), dn2 = _mm256_setzero_ps(), dn3 = _mm256_setzero_ps();
+            for (int vv = 0; vv < V; ++vv) {
+                float p = w.probs[t][vv] * inv_s;
+                float dl = (p - (vv == tgt ? 1.0f : 0.0f)) * eff_w + d_zloss * p;
+                __m256 vdl = _mm256_set1_ps(dl);
+                const float* te = tok_emb + vv * D;
+                dn0 = _mm256_fmadd_ps(_mm256_loadu_ps(te),      vdl, dn0);
+                dn1 = _mm256_fmadd_ps(_mm256_loadu_ps(te + 8),  vdl, dn1);
+                dn2 = _mm256_fmadd_ps(_mm256_loadu_ps(te + 16), vdl, dn2);
+                dn3 = _mm256_fmadd_ps(_mm256_loadu_ps(te + 24), vdl, dn3);
+                axpy32_pre(g_tok_emb + vv * D, nf0, nf1, nf2, nf3, dl);
+            }
+            alignas(32) float d_nf_out[D];
+            _mm256_storeu_ps(d_nf_out, dn0); _mm256_storeu_ps(d_nf_out + 8, dn1);
+            _mm256_storeu_ps(d_nf_out + 16, dn2); _mm256_storeu_ps(d_nf_out + 24, dn3);
+
+            // ---- MTP-2: Gentle Multi-Token Prediction (y[t+1] & y[t+2] from nf_out[t], training-only!) ----
+            if (inv_batch_mask > 0.0f) {
+                constexpr float mtp_w[2] = {0.08f, 0.04f};
+                constexpr int mtp_v_off[2] = {Layout::mtp1_v, Layout::mtp2_v};
+                constexpr int mtp_u_off[2] = {Layout::mtp1_u, Layout::mtp2_u};
+                for (int k = 0; k < 2; ++k) {
+                    int tk = t + k + 1;
+                    if (tk >= T || !mask[tk]) continue;
+                    const float* mv = P + mtp_v_off[k];
+                    const float* mu = P + mtp_u_off[k];
+                    float* gmv = G + mtp_v_off[k];
+                    float* gmu = G + mtp_u_off[k];
+
+                    float z[MTP_R], s[MTP_R], a[MTP_R];
+                    for (int r = 0; r < MTP_R; ++r) {
+                        z[r] = dot32(mv + r * D, w.norm_f_out[t]);
+                        s[r] = fast_sigmoid(z[r]);
+                        a[r] = z[r] * s[r];
+                    }
+                    alignas(32) float h_m[D];
+                    std::memcpy(h_m, w.norm_f_out[t], sizeof(float) * D);
+                    for (int i = 0; i < D; ++i) {
+                        float acc = 0.0f;
+                        const float* ur = mu + i * MTP_R;
+                        for (int r = 0; r < MTP_R; ++r) acc += ur[r] * a[r];
+                        h_m[i] += acc;
+                    }
+                    __m256 hm0 = _mm256_loadu_ps(h_m),      hm1 = _mm256_loadu_ps(h_m + 8);
+                    __m256 hm2 = _mm256_loadu_ps(h_m + 16), hm3 = _mm256_loadu_ps(h_m + 24);
+                    alignas(32) float lg_m[V], pr_m[V];
+                    int vv = 0;
+                    for (; vv + 4 <= V; vv += 4) dot32_4rows(tok_emb + vv * D, hm0, hm1, hm2, hm3, lg_m + vv);
+                    for (; vv < V; ++vv) lg_m[vv] = dot32(tok_emb + vv * D, h_m);
+
+                    float mx_m = lg_m[0];
+                    for (int j = 1; j < V; ++j) if (lg_m[j] > mx_m) mx_m = lg_m[j];
+                    __m256 vmxm = _mm256_set1_ps(mx_m), vsmm = _mm256_setzero_ps();
+                    int j = 0;
+                    for (; j + 8 <= V; j += 8) {
+                        __m256 ex = fast_exp8(_mm256_sub_ps(_mm256_loadu_ps(lg_m + j), vmxm));
+                        _mm256_storeu_ps(pr_m + j, ex);
+                        vsmm = _mm256_add_ps(vsmm, ex);
+                    }
+                    float sm_m = hsum256(vsmm);
+                    for (; j < V; ++j) { pr_m[j] = fast_exp(lg_m[j] - mx_m); sm_m += pr_m[j]; }
+                    float inv_sm = 1.0f / sm_m;
+                    int tgt_k = y_ids[tk];
+                    float wk = mtp_w[k] * inv_batch_mask;
+
+                    __m256 dh0 = _mm256_setzero_ps(), dh1 = _mm256_setzero_ps(), dh2 = _mm256_setzero_ps(), dh3 = _mm256_setzero_ps();
+                    for (int jv = 0; jv < V; ++jv) {
+                        float dl = (pr_m[jv] * inv_sm - (jv == tgt_k ? 1.0f : 0.0f)) * wk;
+                        __m256 vdl = _mm256_set1_ps(dl);
+                        const float* te = tok_emb + jv * D;
+                        dh0 = _mm256_fmadd_ps(_mm256_loadu_ps(te),      vdl, dh0);
+                        dh1 = _mm256_fmadd_ps(_mm256_loadu_ps(te + 8),  vdl, dh1);
+                        dh2 = _mm256_fmadd_ps(_mm256_loadu_ps(te + 16), vdl, dh2);
+                        dh3 = _mm256_fmadd_ps(_mm256_loadu_ps(te + 24), vdl, dh3);
+                        axpy32_pre(g_tok_emb + jv * D, hm0, hm1, hm2, hm3, dl);
+                    }
+                    alignas(32) float d_hm[D];
+                    _mm256_storeu_ps(d_hm, dh0); _mm256_storeu_ps(d_hm + 8, dh1);
+                    _mm256_storeu_ps(d_hm + 16, dh2); _mm256_storeu_ps(d_hm + 24, dh3);
+
+                    // Residual path into d_nf_out + low-rank U_k, V_k backward
+                    float da[MTP_R] = {};
+                    for (int i = 0; i < D; ++i) {
+                        float dhi = d_hm[i];
+                        d_nf_out[i] += dhi;
+                        const float* ur = mu + i * MTP_R;
+                        float* gur = gmu + i * MTP_R;
+                        for (int r = 0; r < MTP_R; ++r) {
+                            da[r] += dhi * ur[r];
+                            gur[r] += dhi * a[r];
+                        }
+                    }
+                    for (int r = 0; r < MTP_R; ++r) {
+                        float dz = da[r] * (s[r] * (1.0f + z[r] * (1.0f - s[r])));
+                        axpy32(gmv + r * D, w.norm_f_out[t], dz);
+                        axpy32(d_nf_out, mv + r * D, dz);
+                    }
+                }
+            }
+
+            rmsnorm_bwd32(w.h_final[t], P + Layout::norm_f, d_nf_out, w.nf_inv[t],
+                          w.dh_out[t], G + Layout::norm_f);
+        }
+
+        // Precompute loop-invariant log_alpha & sigmoid [N_ATTN][H]
+        float alpha_log[N_ATTN][H], la_sig[N_ATTN][H];
+        for (int b = 0; b < N_ATTN; ++b) {
+            for (int h = 0; h < H; ++h) {
+                alpha_log[b][h] = fast_softplus(P[Layout::log_alpha + b * H + h]);
+                la_sig[b][h] = fast_sigmoid(P[Layout::log_alpha + b * H + h]);
+            }
+        }
+
+        float kap_sp[M], kap_sig[M];
+        for (int m = 0; m < M; ++m) {
+            kap_sp[m] = fast_softplus(P[Layout::sh_kappa + m]);
+            kap_sig[m] = fast_sigmoid(P[Layout::sh_kappa + m]);
+        }
+
+        for (int t = 0; t < T; ++t) {
+            std::memset(w.dx0[t], 0, sizeof(float) * D);
+            std::memset(w.d_h_cur[t], 0, sizeof(float) * D);
+            std::memset(w.d_s0[t], 0, sizeof(float) * D);
+            std::memset(w.d_s1[t], 0, sizeof(float) * D);
+            std::memset(w.dgates_next[t], 0, sizeof(float) * E);
+            w.dsurvival_next[t] = 0.0f;
+            for (int l = 0; l < L; ++l) std::memset(w.dh_hist[l][t], 0, sizeof(float) * D);
+        }
+        for (int h = 0; h < H; ++h)
+            for (int t = 0; t < T; ++t)
+                std::memset(w.d_v0[h][t], 0, sizeof(float) * DH);
+
+        const float d_l1_gate = (lambda_l1 * inv_B) / static_cast<float>(L * T * E);
+        const float d_ponder = (ponder_coef * inv_B) / static_cast<float>(T);
+
+        // 2. Backprop through loops l = L-1 .. 0
+        for (int l = L - 1; l >= 0; --l) {
+            const LoopTape& tp = w.tape[l];
+
+            // ---- Confidence-Gated Halting & Exit weighting backward ----
+            float hs = fast_softplus(P[Layout::halt_delta_scale + l]);
+            float hs_sig = fast_sigmoid(P[Layout::halt_delta_scale + l]);
+
+            alignas(32) float d_h_out_l[MAX_T][D];
+            for (int t = 0; t < T; ++t) {
+                float dw_exit = (d_ponder * w.tok_conf[t]) * static_cast<float>(l + 1)
+                                + dot32(w.dh_out[t], tp.h_out_l[t]);
+                __m256 vwe = _mm256_set1_ps(tp.w_exit[t]);
+                for (int i = 0; i < D; i += 8) {
+                    _mm256_storeu_ps(d_h_out_l[t] + i,
+                        _mm256_fmadd_ps(_mm256_loadu_ps(w.dh_out[t] + i), vwe, _mm256_loadu_ps(w.d_h_cur[t] + i)));
+                }
+                std::memset(w.d_h_cur[t], 0, sizeof(float) * D);
+
+                if (l < L - 1) {
+                    float ph = tp.p_halt[t];
+                    float d_surv = dw_exit * ph + w.dsurvival_next[t] * (1.0f - ph);
+                    float d_ph = dw_exit * tp.survival_before[t] - w.dsurvival_next[t] * tp.survival_before[t];
+                    w.dsurvival_next[t] = d_surv;
+
+                    float d_logit = d_ph * ph * (1.0f - ph);
+                    G[Layout::halt_bias + l] += d_logit;
+                    G[Layout::halt_delta_scale + l] += -d_logit * tp.state_delta[t] * hs_sig;
+                    float d_sd = -d_logit * hs;
+                    float coeff = d_sd / (static_cast<float>(D) * tp.state_delta[t]);
+                    __m256 vc = _mm256_set1_ps(coeff);
+                    for (int i = 0; i < D; i += 8) {
+                        __m256 gdiff = _mm256_mul_ps(vc, _mm256_sub_ps(_mm256_loadu_ps(tp.h_out_l[t] + i), _mm256_loadu_ps(tp.h_prev[t] + i)));
+                        _mm256_storeu_ps(d_h_out_l[t] + i, _mm256_add_ps(_mm256_loadu_ps(d_h_out_l[t] + i), gdiff));
+                        _mm256_storeu_ps(w.d_h_cur[t] + i, _mm256_sub_ps(_mm256_loadu_ps(w.d_h_cur[t] + i), gdiff));
+                    }
+                } else {
+                    w.dsurvival_next[t] = dw_exit;
+                }
+            }
+
+            // ---- Gentle Deep Loop Supervision at Loop 4 only (keeps Loop 4 alive while leaving Loops 0-2 free for BiMul!) ----
+            if (l == 4 && inv_batch_mask > 0.0f) {
+                const float w_aux = 0.05f * inv_batch_mask;
+                for (int t = 0; t < T; ++t) {
+                    if (!mask[t]) continue;
+                    alignas(32) float anf[D], alg[V], apr[V];
+                    float ainv;
+                    rmsnorm_fwd32(tp.h_out_l[t], P + Layout::norm_f, anf, ainv);
+                    __m256 a0 = _mm256_loadu_ps(anf),      a1 = _mm256_loadu_ps(anf + 8);
+                    __m256 a2 = _mm256_loadu_ps(anf + 16), a3 = _mm256_loadu_ps(anf + 24);
+                    int vv = 0;
+                    for (; vv + 4 <= V; vv += 4) dot32_4rows(tok_emb + vv * D, a0, a1, a2, a3, alg + vv);
+                    for (; vv < V; ++vv) alg[vv] = dot32(tok_emb + vv * D, anf);
+                    float amx = alg[0];
+                    for (int j = 1; j < V; ++j) if (alg[j] > amx) amx = alg[j];
+                    __m256 vamx = _mm256_set1_ps(amx), vasm = _mm256_setzero_ps();
+                    int j = 0;
+                    for (; j + 8 <= V; j += 8) {
+                        __m256 ex = fast_exp8(_mm256_sub_ps(_mm256_loadu_ps(alg + j), vamx));
+                        _mm256_storeu_ps(apr + j, ex);
+                        vasm = _mm256_add_ps(vasm, ex);
+                    }
+                    float asm_s = hsum256(vasm);
+                    for (; j < V; ++j) { apr[j] = fast_exp(alg[j] - amx); asm_s += apr[j]; }
+                    float inv_as = 1.0f / asm_s;
+                    int tgt = y_ids[t];
+
+                    __m256 da0 = _mm256_setzero_ps(), da1 = _mm256_setzero_ps(), da2 = _mm256_setzero_ps(), da3 = _mm256_setzero_ps();
+                    for (int jv = 0; jv < V; ++jv) {
+                        float dl = (apr[jv] * inv_as - (jv == tgt ? 1.0f : 0.0f)) * w_aux;
+                        __m256 vdl = _mm256_set1_ps(dl);
+                        const float* te = tok_emb + jv * D;
+                        da0 = _mm256_fmadd_ps(_mm256_loadu_ps(te),      vdl, da0);
+                        da1 = _mm256_fmadd_ps(_mm256_loadu_ps(te + 8),  vdl, da1);
+                        da2 = _mm256_fmadd_ps(_mm256_loadu_ps(te + 16), vdl, da2);
+                        da3 = _mm256_fmadd_ps(_mm256_loadu_ps(te + 24), vdl, da3);
+                        axpy32_pre(g_tok_emb + jv * D, a0, a1, a2, a3, dl);
+                    }
+                    alignas(32) float d_anf[D];
+                    _mm256_storeu_ps(d_anf, da0); _mm256_storeu_ps(d_anf + 8, da1);
+                    _mm256_storeu_ps(d_anf + 16, da2); _mm256_storeu_ps(d_anf + 24, da3);
+                    rmsnorm_bwd32(tp.h_out_l[t], P + Layout::norm_f, d_anf, ainv,
+                                  d_h_out_l[t], G + Layout::norm_f);
+                }
+            }
+
+            // ---- Cross-loop skip mixing backward ----
+            if (l == 0) {
+                for (int t = 0; t < T; ++t) {
+                    for (int i = 0; i < D; i += 8) {
+                        _mm256_storeu_ps(w.dh_hist[0][t] + i,
+                            _mm256_add_ps(_mm256_loadu_ps(w.dh_hist[0][t] + i), _mm256_loadu_ps(d_h_out_l[t] + i)));
+                    }
+                }
+            } else {
+                float d_mix_w[L] = {};
+                for (int t = 0; t < T; ++t) {
+                    for (int j = 0; j <= l; ++j) {
+                        d_mix_w[j] += dot32(d_h_out_l[t], w.tape[j].h_cand[t]);
+                        axpy32(w.dh_hist[j][t], d_h_out_l[t], tp.mix_w[j]);
+                    }
+                }
+                float dot_mw = 0.0f;
+                for (int j = 0; j <= l; ++j) dot_mw += d_mix_w[j] * tp.mix_w[j];
+                for (int j = 0; j <= l; ++j) {
+                    G[Layout::loop_mix + l * L + j] += tp.mix_w[j] * (d_mix_w[j] - dot_mw);
+                }
+            }
+
+            // ---- mHC (n=2) Readout, Doubly-Stochastic Mix & Post-Write Backward ----
+            float a_mix = fast_sigmoid(P[Layout::mhc_mix + l]);
+            float g0_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 0]);
+            float g1_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 1]);
+            float r_rd  = fast_sigmoid(P[Layout::mhc_read + l]);
+            float dmhc_r = 0.0f, dmhc_m = 0.0f, dmhc_p0 = 0.0f, dmhc_p1 = 0.0f;
+            __m256 vrd = _mm256_set1_ps(r_rd), vom_r = _mm256_set1_ps(1.0f - r_rd);
+            __m256 vam = _mm256_set1_ps(a_mix), vom_a = _mm256_set1_ps(1.0f - a_mix);
+            __m256 vg0 = _mm256_set1_ps(g0_p), vg1 = _mm256_set1_ps(g1_p);
+
+            for (int t = 0; t < T; ++t) {
+                alignas(32) float ds0_n[D], ds1_n[D];
+                for (int i = 0; i < D; i += 8) {
+                    __m256 dhc = _mm256_loadu_ps(w.dh_hist[l][t] + i);
+                    _mm256_storeu_ps(ds0_n + i, _mm256_fmadd_ps(vrd,   dhc, _mm256_loadu_ps(w.d_s0[t] + i)));
+                    _mm256_storeu_ps(ds1_n + i, _mm256_fmadd_ps(vom_r, dhc, _mm256_loadu_ps(w.d_s1[t] + i)));
+                }
+                for (int i = 0; i < D; ++i) {
+                    dmhc_r  += w.dh_hist[l][t][i] * (tp.s0_out[t][i] - tp.s1_out[t][i]);
+                    dmhc_m  += (ds0_n[i] - ds1_n[i]) * (tp.s1_in[t][i] - tp.s0_in[t][i]);
+                    dmhc_p0 += ds0_n[i] * tp.blk_delta[t][i];
+                    dmhc_p1 += ds1_n[i] * tp.blk_delta[t][i];
+                }
+                for (int i = 0; i < D; i += 8) {
+                    __m256 v0 = _mm256_loadu_ps(ds0_n + i), v1 = _mm256_loadu_ps(ds1_n + i);
+                    // d_delta replaces w.dh_hist[l][t] for the MoE + Attention block backward
+                    _mm256_storeu_ps(w.dh_hist[l][t] + i, _mm256_fmadd_ps(vg0, v0, _mm256_mul_ps(vg1, v1)));
+                    // Propagate stream gradients through doubly-stochastic H_res^T = H_res
+                    _mm256_storeu_ps(w.d_s0[t] + i, _mm256_fmadd_ps(vom_a, v0, _mm256_mul_ps(vam,   v1)));
+                    _mm256_storeu_ps(w.d_s1[t] + i, _mm256_fmadd_ps(vam,   v0, _mm256_mul_ps(vom_a, v1)));
+                }
+            }
+            G[Layout::mhc_read + l]         += dmhc_r  * r_rd  * (1.0f - r_rd);
+            G[Layout::mhc_mix  + l]         += dmhc_m  * a_mix * (1.0f - a_mix);
+            G[Layout::mhc_post + l * 2 + 0] += dmhc_p0 * g0_p  * (1.0f - 0.5f * g0_p);
+            G[Layout::mhc_post + l * 2 + 1] += dmhc_p1 * g1_p  * (1.0f - 0.5f * g1_p);
+
+            // ---- Micro-MoE + Self-Routing + 8-wide AVX2 SparseHarmonic + 3-Primitive DynAct backward ----
+            const float* w1 = P + Layout::w1;
+            const float* w2 = P + Layout::w2;
+            float* gw1 = G + Layout::w1;
+            float* gw2 = G + Layout::w2;
+            const float* gam = P + Layout::sh_gamma;
+            const float* omg = P + Layout::sh_omega;
+            float* g_tau = G + Layout::sh_tau;
+            float* g_gam = G + Layout::sh_gamma;
+            float* g_omg = G + Layout::sh_omega;
+            float* g_kap = G + Layout::sh_kappa;
+            const float* sr_w = P + Layout::self_route_w;
+            float* g_sr_w = G + Layout::self_route_w;
+            float* g_sr_b = G + Layout::self_route_bias + l * E;
+            const float* ar_w = P + Layout::act_router;
+            float* g_ar_w = G + Layout::act_router;
+            float* g_ar_b = G + Layout::act_bias + l * P_ACT;
+            const float* lemb = P + Layout::loop_emb + l * D;
+            float* g_lemb = G + Layout::loop_emb + l * D;
+
+            float d_energy_prev[MAX_T][E];
+            for (int t = 0; t < T; ++t) std::memset(d_energy_prev[t], 0, sizeof(float) * E);
+
+            const __m256 v_zero = _mm256_setzero_ps();
+            const __m256 v_one  = _mm256_set1_ps(1.0f);
+            const __m256 v_four = _mm256_set1_ps(4.0f);
+            const __m256 vms    = _mm256_set1_ps(RES_SCALE * INV_SQRT_E);
+
+            // Prepare scaled d_moe_out and d_h_mid for all T tokens, then batch gw2 with 26x fewer cache writes!
+            for (int t = 0; t < T; ++t) {
+                for (int i = 0; i < D; i += 8) {
+                    __m256 dh = _mm256_loadu_ps(w.dh_hist[l][t] + i);
+                    _mm256_storeu_ps(w.d_moe_out[t] + i, _mm256_mul_ps(dh, vms));
+                    _mm256_storeu_ps(w.d_h_mid[t] + i, dh);
+                }
+            }
+            moe_gw2_bwd_sparse(gw2, &tp.z_gated[0][0], tp.gates, w.d_moe_out, T);
+
+            alignas(32) float dw_act_all[MAX_T][P_ACT];
+            for (int t = 0; t < T; ++t) {
+                __m256 dm0 = _mm256_loadu_ps(w.d_moe_out[t]);
+                __m256 dm1 = _mm256_loadu_ps(w.d_moe_out[t] + 8);
+                __m256 dm2 = _mm256_loadu_ps(w.d_moe_out[t] + 16);
+                __m256 dm3 = _mm256_loadu_ps(w.d_moe_out[t] + 24);
+
+                // Down-proj input backward (4-row dot32_4rows + skipping inactive experts)
+                float dg_cur[E];
+                for (int e = 0; e < E; ++e) dg_cur[e] = d_l1_gate;
+                for (int e = 0; e < E; ++e) {
+                    float g = tp.gates[t][e];
+                    int base = e * D_EXP;
+                    if (g == 0.0f) {
+                        std::memset(w.d_z_act[t] + base, 0, sizeof(float) * D_EXP);
+                        continue;
+                    }
+                    float dg_e = 0.0f;
+                    for (int k = 0; k < D_EXP; k += 4) {
+                        int m0 = base + k;
+                        float dzg4[4];
+                        dot32_4rows(w2 + m0 * D, dm0, dm1, dm2, dm3, dzg4);
+                        for (int q = 0; q < 4; ++q) {
+                            int m = m0 + q;
+                            dg_e += dzg4[q] * tp.z_act[t][m];
+                            w.d_z_act[t][m] = dzg4[q] * g;
+                        }
+                    }
+                    dg_cur[e] += dg_e;
+                }
+
+                // Self-routing gate backward
+                float d_self_e[E] = {};
+                const float* src_e = (l == 0) ? tp.neuron_energy[t] : w.tape[l - 1].neuron_energy[t];
+                for (int e = 0; e < E; ++e) {
+                    if (tp.gates_pre[t][e] <= 0.0f) continue;
+                    float dgp = dg_cur[e];
+                    g_sr_b[e] += dgp;
+                    for (int j = 0; j < E; ++j) {
+                        g_sr_w[j * E + e] += src_e[j] * dgp;
+                        if (l == 0) d_self_e[j] += dgp * sr_w[j * E + e];
+                        else        d_energy_prev[t][j] += dgp * sr_w[j * E + e];
+                    }
+                }
+
+                // Combine energy gradient from loop l+1
+                for (int e = 0; e < E; ++e) {
+                    float de = (l == 0 ? d_self_e[e] : 0.0f) + w.dgates_next[t][e];
+                    if (de != 0.0f) {
+                        float scale_e = de * (1.0f / static_cast<float>(D_EXP));
+                        int base = e * D_EXP;
+                        for (int k = 0; k < D_EXP; ++k) {
+                            int m = base + k;
+                            float za = tp.z_act[t][m];
+                            if (za > 0.0f)      w.d_z_act[t][m] += scale_e;
+                            else if (za < 0.0f) w.d_z_act[t][m] -= scale_e;
+                        }
+                    }
+                }
+
+                // 8-wide AVX2 3-Primitive DynAct (AdaptSH + SiLU + BiMul) backward (zero tape bloat!)
+                const float* tau = P + Layout::sh_tau;
+                float w0 = tp.w_act[t][0], w1a = tp.w_act[t][1], w2a = tp.w_act[t][2];
+                __m256 vw0 = _mm256_set1_ps(w0), vw1 = _mm256_set1_ps(w1a), vw2 = _mm256_set1_ps(w2a);
+                __m256 vdw0 = v_zero, vdw1 = v_zero, vdw2 = v_zero;
+                float* dz_t = w.dz_buf[t];
+
+                for (int e = 0; e < E; ++e) {
+                    int base = e * D_EXP;
+                    if (l == L - 1 && tp.gates[t][e] == 0.0f) {
+                        std::memset(dz_t + base, 0, sizeof(float) * D_EXP);
+                        continue;
+                    }
+                    for (int k = 0; k < D_EXP; k += 8) {
+                        int m = base + k;
+                        __m256 vdza = _mm256_loadu_ps(w.d_z_act[t] + m);
+                        __m256 vz   = _mm256_loadu_ps(tp.z_pre[t] + m);
+                        __m256 vsig = _mm256_loadu_ps(tp.sig_z[t] + m);
+                        __m256 vp1  = _mm256_mul_ps(vz, vsig);
+                        __m256 vp1_sw = _mm256_permute_ps(vp1, 0xB1);
+                        __m256 vp2  = _mm256_mul_ps(vz, vp1_sw);
+                        vdw1 = _mm256_fmadd_ps(vdza, vp1, vdw1);
+                        vdw2 = _mm256_fmadd_ps(vdza, vp2, vdw2);
+
+                        __m256 dsilu = _mm256_mul_ps(vsig, _mm256_fmadd_ps(vz, _mm256_sub_ps(v_one, vsig), v_one));
+                        __m256 vdz = _mm256_mul_ps(_mm256_mul_ps(vdza, vw1), dsilu);
+
+                        if (w2a > 0.0f) {
+                            __m256 vdp2 = _mm256_mul_ps(vdza, vw2);
+                            __m256 vdp2_sw = _mm256_permute_ps(vdp2, 0xB1);
+                            __m256 vz_sw   = _mm256_permute_ps(vz, 0xB1);
+                            vdz = _mm256_fmadd_ps(vdp2, vp1_sw, vdz);
+                            vdz = _mm256_fmadd_ps(_mm256_mul_ps(vdp2_sw, vz_sw), dsilu, vdz);
+                        }
+
+                        if (w0 > 0.0f) {
+                            __m256 vr = _mm256_max_ps(v_zero, _mm256_sub_ps(vz, _mm256_loadu_ps(tau + m)));
+                            __m256 mask_r = _mm256_cmp_ps(vr, v_zero, _CMP_GT_OQ);
+                            __m256 vdp0_all = _mm256_mul_ps(vdza, vw0);
+                            // Straight-through leaky gradient (0.05) on z <= tau so silent neurons can pull tau down & revive!
+                            __m256 vleak = _mm256_mul_ps(_mm256_andnot_ps(mask_r, vdp0_all), _mm256_set1_ps(0.05f));
+                            vdz = _mm256_add_ps(vdz, vleak);
+                            _mm256_storeu_ps(g_tau + m, _mm256_sub_ps(_mm256_loadu_ps(g_tau + m), vleak));
+                            if (_mm256_movemask_ps(mask_r) != 0) {
+                                __m256 vdp0 = _mm256_and_ps(vdp0_all, mask_r);
+                                __m256 vomg = _mm256_loadu_ps(omg + m);
+                                __m256 vgam = _mm256_loadu_ps(gam + m);
+                                __m256 vkap = _mm256_loadu_ps(kap_sp + m);
+                                __m256 vksg = _mm256_loadu_ps(kap_sig + m);
+                                __m256 vsn, vcs;
+                                fast_sincos8(_mm256_mul_ps(vomg, vz), vsn, vcs);
+                                __m256 vrc = _mm256_min_ps(vr, v_four);
+                                __m256 m_lt4 = _mm256_cmp_ps(vr, v_four, _CMP_LT_OQ);
+                                __m256 vgin = _mm256_fmadd_ps(vgam, vsn, _mm256_fmadd_ps(vkap, vrc, v_one));
+                                __m256 vp0 = _mm256_mul_ps(vr, vgin);
+                                vdw0 = _mm256_fmadd_ps(vdza, vp0, vdw0);
+
+                                __m256 vextra = _mm256_and_ps(_mm256_mul_ps(vr, vkap), m_lt4);
+                                __m256 vdr = _mm256_mul_ps(vdp0, _mm256_add_ps(vgin, vextra));
+                                __m256 vdoz = _mm256_mul_ps(_mm256_mul_ps(vdp0, vr), _mm256_mul_ps(vgam, vcs));
+
+                                vdz = _mm256_add_ps(vdz, _mm256_fmadd_ps(vdoz, vomg, vdr));
+                                _mm256_storeu_ps(g_tau + m, _mm256_sub_ps(_mm256_loadu_ps(g_tau + m), vdr));
+                                _mm256_storeu_ps(g_gam + m, _mm256_fmadd_ps(_mm256_mul_ps(vdp0, vr), vsn, _mm256_loadu_ps(g_gam + m)));
+                                _mm256_storeu_ps(g_omg + m, _mm256_fmadd_ps(vdoz, vz, _mm256_loadu_ps(g_omg + m)));
+                                _mm256_storeu_ps(g_kap + m, _mm256_fmadd_ps(_mm256_mul_ps(vdp0, vr), _mm256_mul_ps(vrc, vksg), _mm256_loadu_ps(g_kap + m)));
+                            }
+                        }
+                        _mm256_storeu_ps(dz_t + m, vdz);
+                    }
+                }
+                dw_act_all[t][0] = hsum256(vdw0);
+                dw_act_all[t][1] = hsum256(vdw1);
+                dw_act_all[t][2] = hsum256(vdw2);
+            }
+
+            // Batched Up-proj backward: 2-token SGEMM for d_x_norm + 2-row outer SGEMM for gw1 (26x fewer cache writes!)
+            gemm_nn_d32_2t<false>(&w.dz_buf[0][0], M, w1, &w.d_x_norm[0][0], D, T, M);
+            gemm_tn_d32_acc(gw1, &w.dz_buf[0][0], M, &tp.x_norm[0][0], D, T, M);
+
+            for (int t = 0; t < T; ++t) {
+                // DynAct 3-primitive router backward
+                alignas(32) float x_cond[D];
+                for (int i = 0; i < D; i += 8) {
+                    _mm256_storeu_ps(x_cond + i,
+                        _mm256_add_ps(_mm256_loadu_ps(tp.x_norm[t] + i), _mm256_loadu_ps(lemb + i)));
+                }
+                for (int p = 0; p < P_ACT; ++p) {
+                    if (tp.act_pre[t][p] <= 0.0f) continue;
+                    float dap = dw_act_all[t][p] * INV_SQRT_3;
+                    g_ar_b[p] += dap;
+                    axpy32(g_ar_w + p * D, x_cond, dap);
+                    axpy32(w.d_x_norm[t], ar_w + p * D, dap);
+                    axpy32(g_lemb, ar_w + p * D, dap);
+                }
+
+                // Per-loop FiLM RMSNorm2 backward into d_h_mid
+                rmsnorm_bwd32(tp.h_mid[t], P + Layout::norm2 + l * D, w.d_x_norm[t], tp.n2_inv[t],
+                              w.d_h_mid[t], G + Layout::norm2 + l * D);
+            }
+
+            // Store d_energy_prev for loop l-1
+            for (int t = 0; t < T; ++t) std::memcpy(w.dgates_next[t], d_energy_prev[t], sizeof(float) * E);
+
+            // ---- LearnedKernelAttention backward (2 Alternating Blocks, DH=16) ----
+            const int blk = l & 1;
+            const float* w_proj = P + Layout::w_proj + blk * (D * D);
+            float* gw_proj = G + Layout::w_proj + blk * (D * D);
+            const float* vg_w = P + Layout::val_gate_w + blk * (H * D);
+            float* g_vg_w = G + Layout::val_gate_w + blk * (H * D);
+            float* g_vg_b = G + Layout::val_gate_b + blk * H;
+
+            alignas(32) float d_n1_out[MAX_T][D];
+            alignas(32) float d_gated_all[MAX_T][D];
+            __m256 v_rs = _mm256_set1_ps(RES_SCALE);
+            for (int t = 0; t < T; ++t) {
+                std::memset(d_n1_out[t], 0, sizeof(float) * D);
+                for (int h = 0; h < H; ++h) {
+                    __m256 vvg = _mm256_set1_ps(tp.v_gate[t][h]);
+                    _mm256_storeu_ps(w.gated_buf[t] + h * DH,     _mm256_mul_ps(_mm256_loadu_ps(tp.attn_v[t] + h * DH), vvg));
+                    _mm256_storeu_ps(w.gated_buf[t] + h * DH + 8, _mm256_mul_ps(_mm256_loadu_ps(tp.attn_v[t] + h * DH + 8), vvg));
+                }
+                for (int i = 0; i < D; i += 8) {
+                    _mm256_storeu_ps(w.d_proj_scaled[t] + i, _mm256_mul_ps(_mm256_loadu_ps(w.d_h_mid[t] + i), v_rs));
+                }
+            }
+            gemm_nn_d32_2t<false>(&w.d_proj_scaled[0][0], D, w_proj, &d_gated_all[0][0], D, T, D);
+            gemm_tn_d32_acc(gw_proj, &w.d_proj_scaled[0][0], D, &w.gated_buf[0][0], D, T, D);
+
+            for (int t = 0; t < T; ++t) {
+                // Val-gate backward
+                for (int h = 0; h < H; ++h) {
+                    float vg = tp.v_gate[t][h];
+                    __m256 vvg = _mm256_set1_ps(vg);
+                    __m256 vdg0 = _mm256_loadu_ps(d_gated_all[t] + h * DH);
+                    __m256 vdg1 = _mm256_loadu_ps(d_gated_all[t] + h * DH + 8);
+                    float dvg = hsum256(_mm256_fmadd_ps(vdg1, _mm256_loadu_ps(tp.attn_v[t] + h * DH + 8),
+                                        _mm256_mul_ps(vdg0, _mm256_loadu_ps(tp.attn_v[t] + h * DH))));
+                    _mm256_storeu_ps(w.d_attn_out[t] + h * DH,     _mm256_mul_ps(vdg0, vvg));
+                    _mm256_storeu_ps(w.d_attn_out[t] + h * DH + 8, _mm256_mul_ps(vdg1, vvg));
+                    float dvg_l = dvg * vg * (1.0f - vg);
+                    g_vg_b[h] += dvg_l;
+                    axpy32(g_vg_w + h * D, tp.n1_out[t], dvg_l);
+                    axpy32(d_n1_out[t], vg_w + h * D, dvg_l);
+                }
+            }
+
+            // Attention scores & Q/K/V backward
+            for (int h = 0; h < H; ++h) {
+                for (int t = 0; t < T; ++t) {
+                    std::memset(w.d_q_rot[h][t], 0, sizeof(float) * DH);
+                    std::memset(w.d_k_rot[h][t], 0, sizeof(float) * DH);
+                    std::memset(w.d_v[h][t], 0, sizeof(float) * DH);
+                }
+            }
+
+            const float* sp_mg = P + Layout::sparse_margin + l * H;
+            const float* sp_qd = P + Layout::sparse_quad + l * H;
+            const float* dot_w = P + Layout::dot_w + blk * (H * D);
+            const float* dist_w = P + Layout::dist_w + blk * (H * D);
+            const float* rho_w = P + Layout::rho_w + blk * (H * 2 * D);
+
+            for (int h = 0; h < H; ++h) {
+                float aq_h = fast_sigmoid(sp_qd[h]);
+                float one_m_aq_h = 1.0f - aq_h;
+                float mg_sig_h = fast_sigmoid(sp_mg[h]);
+                float g_aq_l = 0.0f, g_sp_th = 0.0f, g_sp_mg = 0.0f, g_la = 0.0f;
+                float* g_rel_h = G + Layout::rel_bias + (blk * H + h) * MAX_T;
+                const float* rw_h1 = rho_w + (h * 2 + 0) * D;
+                const float* rw_h2 = rho_w + (h * 2 + 1) * D;
+                float* g_rw_h1 = G + Layout::rho_w + ((blk * H + h) * 2 + 0) * D;
+                float* g_rw_h2 = G + Layout::rho_w + ((blk * H + h) * 2 + 1) * D;
+
+                for (int i = 0; i < T; ++i) {
+                    __m256 vdout0 = _mm256_loadu_ps(w.d_attn_out[i] + h * DH);
+                    __m256 vdout1 = _mm256_loadu_ps(w.d_attn_out[i] + h * DH + 8);
+                    float d_attn[MAX_T];
+                    float d_sc_buf[MAX_T];
+                    float g_w0 = 0.0f, g_w1 = 0.0f, g_w2 = 0.0f;
+                    float inv_sp = 1.0f / (tp.sp_sum[h][i] + 1e-6f);
+                    float inv_mc = 1.0f / (tp.mc_sum[h][i] + 1e-6f);
+                    float w0 = tp.dyn_kw[h][i][0];
+                    float w1 = tp.dyn_kw[h][i][1];
+                    float w2 = tp.dyn_kw[h][i][2];
+
+                    const float* psm_row = w.attn_psm(l, h, i, T);
+                    const float* psp_row = w.attn_psp(l, h, i, T);
+                    const float* rsp_row = w.attn_rsp(l, h, i, T);
+                    const float* pmc_row = w.attn_pmc(l, h, i, T);
+                    const float* rmc_row = w.attn_rmc(l, h, i, T);
+
+                    int j = 0;
+                    for (; j + 4 <= i + 1; j += 4) {
+                        __m256 p0 = _mm256_fmadd_ps(vdout1, _mm256_loadu_ps(tp.v_mat[h][j + 0] + 8), _mm256_mul_ps(vdout0, _mm256_loadu_ps(tp.v_mat[h][j + 0])));
+                        __m256 p1 = _mm256_fmadd_ps(vdout1, _mm256_loadu_ps(tp.v_mat[h][j + 1] + 8), _mm256_mul_ps(vdout0, _mm256_loadu_ps(tp.v_mat[h][j + 1])));
+                        __m256 p2 = _mm256_fmadd_ps(vdout1, _mm256_loadu_ps(tp.v_mat[h][j + 2] + 8), _mm256_mul_ps(vdout0, _mm256_loadu_ps(tp.v_mat[h][j + 2])));
+                        __m256 p3 = _mm256_fmadd_ps(vdout1, _mm256_loadu_ps(tp.v_mat[h][j + 3] + 8), _mm256_mul_ps(vdout0, _mm256_loadu_ps(tp.v_mat[h][j + 3])));
+                        __m256 tt = _mm256_hadd_ps(_mm256_hadd_ps(p0, p1), _mm256_hadd_ps(p2, p3));
+                        __m128 da4 = _mm_add_ps(_mm256_castps256_ps128(tt), _mm256_extractf128_ps(tt, 1));
+                        _mm_storeu_ps(d_attn + j, da4);
+                        for (int q = 0; q < 4; ++q) {
+                            int jj = j + q;
+                            float da = d_attn[jj];
+                            float psm = psm_row[jj];
+                            float psp = psp_row[jj];
+                            float pmc = pmc_row[jj];
+                            __m256 va = _mm256_set1_ps(w0 * psm + w1 * psp + w2 * pmc);
+                            _mm256_storeu_ps(w.d_v[h][jj],     _mm256_fmadd_ps(vdout0, va, _mm256_loadu_ps(w.d_v[h][jj])));
+                            _mm256_storeu_ps(w.d_v[h][jj] + 8, _mm256_fmadd_ps(vdout1, va, _mm256_loadu_ps(w.d_v[h][jj] + 8)));
+                            g_w0 += da * psm;
+                            g_w1 += da * psp;
+                            g_w2 += da * pmc;
+                        }
+                    }
+                    for (; j <= i; ++j) {
+                        float da = dot16(w.d_attn_out[i] + h * DH, tp.v_mat[h][j]);
+                        d_attn[j] = da;
+                        float psm = psm_row[j];
+                        float psp = psp_row[j];
+                        float pmc = pmc_row[j];
+                        __m256 va = _mm256_set1_ps(w0 * psm + w1 * psp + w2 * pmc);
+                        _mm256_storeu_ps(w.d_v[h][j],     _mm256_fmadd_ps(vdout0, va, _mm256_loadu_ps(w.d_v[h][j])));
+                        _mm256_storeu_ps(w.d_v[h][j] + 8, _mm256_fmadd_ps(vdout1, va, _mm256_loadu_ps(w.d_v[h][j] + 8)));
+                        g_w0 += da * psm;
+                        g_w1 += da * psp;
+                        g_w2 += da * pmc;
+                    }
+
+                    float dot_sm = w0 * g_w0;
+                    float dot_sp = w1 * g_w1;
+                    float dot_mc = w2 * g_w2;
+                    float g_max_tok = 0.0f;
+
+                    for (int jj = 0; jj <= i; ++jj) {
+                        float da = d_attn[jj];
+                        float d_sc = psm_row[jj] * (da * w0 - dot_sm);
+                        float rs = rsp_row[jj];
+                        if (rs > 0.0f) {
+                            float d_raw = (da * w1 - dot_sp) * inv_sp;
+                            g_aq_l += d_raw * rs * (rs - 1.0f);
+                            float d_rs = d_raw * (one_m_aq_h + 2.0f * aq_h * rs);
+                            d_sc += d_rs;
+                            g_sp_th -= d_rs;
+                        }
+                        float rc = rmc_row[jj];
+                        if (rc > 0.0f) {
+                            float d_raw = (da * w2 - dot_mc) * inv_mc;
+                            g_aq_l += d_raw * rc * (rc - 1.0f);
+                            float d_rc = d_raw * (one_m_aq_h + 2.0f * aq_h * rc);
+                            d_sc += d_rc;
+                            g_max_tok -= d_rc;
+                            g_sp_mg += d_rc;
+                        }
+                        d_sc_buf[jj] = d_sc;
+                    }
+                    d_sc_buf[tp.arg_max[h][i]] += g_max_tok;
+
+                    float dist_p = tp.dyn_dist_pre[h][i];
+                    float ds = fast_softplus(dist_p);
+                    float ds_sig = fast_sigmoid(dist_p);
+                    float dot_c = (tp.dyn_dot[h][i] + ds * (2.0f * INV_SQRT_DH)) * INV_SQRT_DH;
+                    float dist_b = -2.0f * ds;
+                    float temp = (1.0f + alpha_log[blk][h] * tables.log_pos[i]) * INV_SQRT_DH;
+                    float qk_s = dot_c * temp;
+                    float g_dot_i = 0.0f, g_dist_i = 0.0f;
+                    __m256 vqi0 = _mm256_loadu_ps(tp.q_rot[h][i]);
+                    __m256 vqi1 = _mm256_loadu_ps(tp.q_rot[h][i] + 8);
+                    __m256 vdqi0 = _mm256_loadu_ps(w.d_q_rot[h][i]);
+                    __m256 vdqi1 = _mm256_loadu_ps(w.d_q_rot[h][i] + 8);
+
+                    j = 0;
+                    for (; j + 4 <= i + 1; j += 4) {
+                        __m256 k0a = _mm256_loadu_ps(tp.k_rot[h][j + 0]), k0b = _mm256_loadu_ps(tp.k_rot[h][j + 0] + 8);
+                        __m256 k1a = _mm256_loadu_ps(tp.k_rot[h][j + 1]), k1b = _mm256_loadu_ps(tp.k_rot[h][j + 1] + 8);
+                        __m256 k2a = _mm256_loadu_ps(tp.k_rot[h][j + 2]), k2b = _mm256_loadu_ps(tp.k_rot[h][j + 2] + 8);
+                        __m256 k3a = _mm256_loadu_ps(tp.k_rot[h][j + 3]), k3b = _mm256_loadu_ps(tp.k_rot[h][j + 3] + 8);
+                        __m256 p0 = _mm256_fmadd_ps(vqi1, k0b, _mm256_mul_ps(vqi0, k0a));
+                        __m256 p1 = _mm256_fmadd_ps(vqi1, k1b, _mm256_mul_ps(vqi0, k1a));
+                        __m256 p2 = _mm256_fmadd_ps(vqi1, k2b, _mm256_mul_ps(vqi0, k2a));
+                        __m256 p3 = _mm256_fmadd_ps(vqi1, k3b, _mm256_mul_ps(vqi0, k3a));
+                        __m256 tt = _mm256_hadd_ps(_mm256_hadd_ps(p0, p1), _mm256_hadd_ps(p2, p3));
+                        __m128 qk4 = _mm_add_ps(_mm256_castps256_ps128(tt), _mm256_extractf128_ps(tt, 1));
+                        alignas(16) float fq[4];
+                        _mm_store_ps(fq, qk4);
+                        __m256 ksa[4] = {k0a, k1a, k2a, k3a};
+                        __m256 ksb[4] = {k0b, k1b, k2b, k3b};
+                        for (int q = 0; q < 4; ++q) {
+                            int jj = j + q;
+                            float d_sc = d_sc_buf[jj];
+                            g_rel_h[i - jj] += d_sc;
+                            float qk = fq[q];
+                            __m256 vdqk = _mm256_set1_ps(d_sc * qk_s);
+                            vdqi0 = _mm256_fmadd_ps(ksa[q], vdqk, vdqi0);
+                            vdqi1 = _mm256_fmadd_ps(ksb[q], vdqk, vdqi1);
+                            _mm256_storeu_ps(w.d_k_rot[h][jj],     _mm256_fmadd_ps(vqi0, vdqk, _mm256_loadu_ps(w.d_k_rot[h][jj])));
+                            _mm256_storeu_ps(w.d_k_rot[h][jj] + 8, _mm256_fmadd_ps(vqi1, vdqk, _mm256_loadu_ps(w.d_k_rot[h][jj] + 8)));
+                            float d_temp = d_sc * (dot_c * qk + dist_b);
+                            g_la += d_temp * INV_SQRT_DH * tables.log_pos[i];
+                            g_dot_i += d_sc * temp * INV_SQRT_DH * qk;
+                            g_dist_i += d_sc * temp * (2.0f * INV_SQRT_DH * INV_SQRT_DH * qk - 2.0f);
+                        }
+                    }
+                    for (; j <= i; ++j) {
+                        float d_sc = d_sc_buf[j];
+                        g_rel_h[i - j] += d_sc;
+                        __m256 vkj0 = _mm256_loadu_ps(tp.k_rot[h][j]);
+                        __m256 vkj1 = _mm256_loadu_ps(tp.k_rot[h][j] + 8);
+                        float qk = hsum256(_mm256_fmadd_ps(vqi1, vkj1, _mm256_mul_ps(vqi0, vkj0)));
+                        __m256 vdqk = _mm256_set1_ps(d_sc * qk_s);
+                        vdqi0 = _mm256_fmadd_ps(vkj0, vdqk, vdqi0);
+                        vdqi1 = _mm256_fmadd_ps(vkj1, vdqk, vdqi1);
+                        _mm256_storeu_ps(w.d_k_rot[h][j],     _mm256_fmadd_ps(vqi0, vdqk, _mm256_loadu_ps(w.d_k_rot[h][j])));
+                        _mm256_storeu_ps(w.d_k_rot[h][j] + 8, _mm256_fmadd_ps(vqi1, vdqk, _mm256_loadu_ps(w.d_k_rot[h][j] + 8)));
+                        float d_temp = d_sc * (dot_c * qk + dist_b);
+                        g_la += d_temp * INV_SQRT_DH * tables.log_pos[i];
+                        g_dot_i += d_sc * temp * INV_SQRT_DH * qk;
+                        g_dist_i += d_sc * temp * (2.0f * INV_SQRT_DH * INV_SQRT_DH * qk - 2.0f);
+                    }
+                    _mm256_storeu_ps(w.d_q_rot[h][i], vdqi0);
+                    _mm256_storeu_ps(w.d_q_rot[h][i] + 8, vdqi1);
+
+                    // Per-input & per-loop 3-kernel router gradients
+                    float dot_kw = dot_sm + dot_sp + dot_mc;
+                    float dz0 = w0 * (g_w0 - dot_kw);
+                    float dz1 = w1 * (g_w1 - dot_kw);
+                    float dz2 = w2 * (g_w2 - dot_kw);
+                    int rlb_off = Layout::rho_loop_b + (l * H + h) * 3;
+                    G[rlb_off + 0] += dz0;
+                    G[rlb_off + 1] += dz1;
+                    G[rlb_off + 2] += dz2;
+                    axpy32(g_rw_h1, tp.n1_out[i], dz1);
+                    axpy32(g_rw_h2, tp.n1_out[i], dz2);
+                    axpy32(d_n1_out[i], rw_h1, dz1);
+                    axpy32(d_n1_out[i], rw_h2, dz2);
+
+                    G[Layout::dot_loop_b + l * H + h] += g_dot_i;
+                    axpy32(G + Layout::dot_w + (blk * H + h) * D, tp.n1_out[i], g_dot_i);
+                    axpy32(d_n1_out[i], dot_w + h * D, g_dot_i);
+
+                    float d_dist_p = g_dist_i * ds_sig;
+                    G[Layout::dist_loop_b + l * H + h] += d_dist_p;
+                    axpy32(G + Layout::dist_w + (blk * H + h) * D, tp.n1_out[i], d_dist_p);
+                    axpy32(d_n1_out[i], dist_w + h * D, d_dist_p);
+                }
+
+                G[Layout::sparse_quad + l * H + h]   += g_aq_l * aq_h * one_m_aq_h;
+                G[Layout::sparse_theta + l * H + h]  += g_sp_th;
+                G[Layout::sparse_margin + l * H + h] += g_sp_mg * mg_sig_h;
+                G[Layout::log_alpha + blk * H + h]   += g_la * la_sig[blk][h];
+            }
+
+            // RoPE + QK-RMSNorm + Per-Head ResFormer Value Residual backward -> d_qkv
+            for (int t = 0; t < T; ++t) std::memset(w.d_qkv[t], 0, sizeof(float) * 3 * D);
+            const float* qn_w = P + Layout::q_norm + blk * DH;
+            const float* kn_w = P + Layout::k_norm + blk * DH;
+            float* g_qn_w = G + Layout::q_norm + blk * DH;
+            float* g_kn_w = G + Layout::k_norm + blk * DH;
+            for (int h = 0; h < H; ++h) {
+                float vr = (l == 0) ? 0.0f : fast_sigmoid(P[Layout::v_res_logit + l * H + h]);
+                float om_vr = 1.0f - vr;
+                __m256 vvr = _mm256_set1_ps(vr), vom_vr = _mm256_set1_ps(om_vr);
+                float g_vr_h = 0.0f;
+                for (int t = 0; t < T; ++t) {
+                    alignas(32) float dqn[DH], dkn[DH];
+                    for (int p = 0; p < DH / 2; ++p) {
+                        float cs = tables.rope_cos[t][p], sn = tables.rope_sin[t][p];
+                        float dq0 = w.d_q_rot[h][t][2 * p], dq1 = w.d_q_rot[h][t][2 * p + 1];
+                        dqn[2 * p]     = dq0 * cs + dq1 * sn;
+                        dqn[2 * p + 1] = -dq0 * sn + dq1 * cs;
+                        float dk0 = w.d_k_rot[h][t][2 * p], dk1 = w.d_k_rot[h][t][2 * p + 1];
+                        dkn[2 * p]     = dk0 * cs + dk1 * sn;
+                        dkn[2 * p + 1] = -dk0 * sn + dk1 * cs;
+                    }
+                    rmsnorm_bwd16(tp.q_raw[h][t], qn_w, dqn, tp.q_inv[h][t],
+                                  w.d_qkv[t] + h * DH, g_qn_w);
+                    rmsnorm_bwd16(tp.k_raw[h][t], kn_w, dkn, tp.k_inv[h][t],
+                                  w.d_qkv[t] + D + h * DH, g_kn_w);
+                    float* dv_dst = w.d_qkv[t] + 2 * D + h * DH;
+                    for (int k = 0; k < DH; k += 8) {
+                        __m256 vdv = _mm256_loadu_ps(w.d_v[h][t] + k);
+                        if (l == 0) {
+                            _mm256_storeu_ps(dv_dst + k, _mm256_add_ps(vdv, _mm256_loadu_ps(w.d_v0[h][t] + k)));
+                        } else {
+                            __m256 vdiff = _mm256_sub_ps(_mm256_loadu_ps(w.tape[0].v_mat[h][t] + k), _mm256_loadu_ps(tp.v_raw[h][t] + k));
+                            g_vr_h += hsum256(_mm256_mul_ps(vdv, vdiff));
+                            _mm256_storeu_ps(w.d_v0[h][t] + k, _mm256_fmadd_ps(vdv, vvr, _mm256_loadu_ps(w.d_v0[h][t] + k)));
+                            _mm256_storeu_ps(dv_dst + k, _mm256_mul_ps(vdv, vom_vr));
+                        }
+                    }
+                }
+                if (l > 0) G[Layout::v_res_logit + l * H + h] += g_vr_h * vr * om_vr;
+            }
+
+            // AVX2 Gated 3-tap causal conv + Register-blocked SGEMM QKV projection backward
+            const float* w_qkv = P + Layout::w_qkv + blk * (3 * D * D);
+            float* gw_qkv = G + Layout::w_qkv + blk * (3 * D * D);
+            const float* cw0 = P + Layout::conv_w0;
+            const float* cw1 = P + Layout::conv_w1;
+            const float* cw2 = P + Layout::conv_w2;
+            float* gcw0 = G + Layout::conv_w0;
+            float* gcw1 = G + Layout::conv_w1;
+            float* gcw2 = G + Layout::conv_w2;
+            const float* cg_w = P + Layout::conv_gate;
+            float* g_cg_w = G + Layout::conv_gate;
+            float& g_cg_b = G[Layout::conv_loop_bias + l];
+
+            for (int t = 0; t < T; ++t) std::memset(w.d_qkv_raw[t], 0, sizeof(float) * 3 * D);
+            for (int t = 0; t < T; ++t) {
+                float cg = tp.c_gate[t];
+                float om_cg = 1.0f - cg;
+                __m256 vcg = _mm256_set1_ps(cg), vom = _mm256_set1_ps(om_cg);
+                __m256 vdcg = v_zero;
+                for (int r = 0; r < 3 * D; r += 8) {
+                    __m256 vdq = _mm256_loadu_ps(w.d_qkv[t] + r);
+                    __m256 vraw0 = _mm256_loadu_ps(tp.qkv_raw[t] + r);
+                    vdcg = _mm256_fmadd_ps(vdq, _mm256_sub_ps(_mm256_loadu_ps(tp.qkv_c[t] + r), vraw0), vdcg);
+                    __m256 vdc = _mm256_mul_ps(vdq, vcg);
+                    _mm256_storeu_ps(gcw2 + r, _mm256_fmadd_ps(vdc, vraw0, _mm256_loadu_ps(gcw2 + r)));
+                    _mm256_storeu_ps(w.d_qkv_raw[t] + r,
+                        _mm256_fmadd_ps(vdc, _mm256_loadu_ps(cw2 + r),
+                            _mm256_fmadd_ps(vdq, vom, _mm256_loadu_ps(w.d_qkv_raw[t] + r))));
+                    if (t >= 1) {
+                        _mm256_storeu_ps(gcw1 + r, _mm256_fmadd_ps(vdc, _mm256_loadu_ps(tp.qkv_raw[t - 1] + r), _mm256_loadu_ps(gcw1 + r)));
+                        _mm256_storeu_ps(w.d_qkv_raw[t - 1] + r, _mm256_fmadd_ps(vdc, _mm256_loadu_ps(cw1 + r), _mm256_loadu_ps(w.d_qkv_raw[t - 1] + r)));
+                    }
+                    if (t >= 2) {
+                        _mm256_storeu_ps(gcw0 + r, _mm256_fmadd_ps(vdc, _mm256_loadu_ps(tp.qkv_raw[t - 2] + r), _mm256_loadu_ps(gcw0 + r)));
+                        _mm256_storeu_ps(w.d_qkv_raw[t - 2] + r, _mm256_fmadd_ps(vdc, _mm256_loadu_ps(cw0 + r), _mm256_loadu_ps(w.d_qkv_raw[t - 2] + r)));
+                    }
+                }
+                float d_cg_l = hsum256(vdcg) * cg * om_cg;
+                g_cg_b += d_cg_l;
+                axpy32(g_cg_w, tp.n1_out[t], d_cg_l);
+                axpy32(d_n1_out[t], cg_w, d_cg_l);
+            }
+
+            // Batched QKV backward: 2-token SGEMM for d_n1_out + 2-row outer SGEMM for gw_qkv!
+            gemm_nn_d32_2t<true>(&w.d_qkv_raw[0][0], 3 * D, w_qkv, &d_n1_out[0][0], D, T, 3 * D);
+            gemm_tn_d32_acc(gw_qkv, &w.d_qkv_raw[0][0], 3 * D, &tp.n1_out[0][0], D, T, 3 * D);
+
+            float ig = P[Layout::in_gate + l];
+            float p_pre = fast_sigmoid(P[Layout::mhc_pre + l]);
+            __m256 vig = _mm256_set1_ps(ig);
+            __m256 vp0 = _mm256_set1_ps(p_pre), vp1 = _mm256_set1_ps(1.0f - p_pre);
+            float dig_loop = 0.0f;
+            float dmhc_pre = 0.0f;
+            for (int t = 0; t < T; ++t) {
+                // Per-loop FiLM RMSNorm1 + mHC pre-map + input re-injection backward
+                // Note: blk_delta = h_blk - h_in -> subtract d_delta (stored in w.dh_hist[l][t]) from d_h_mid!
+                alignas(32) float d_h_in[D];
+                for (int i = 0; i < D; i += 8) {
+                    _mm256_storeu_ps(d_h_in + i,
+                        _mm256_sub_ps(_mm256_loadu_ps(w.d_h_mid[t] + i), _mm256_loadu_ps(w.dh_hist[l][t] + i)));
+                }
+                rmsnorm_bwd32(tp.h_in[t], P + Layout::norm1 + l * D, d_n1_out[t], tp.n1_inv[t],
+                              d_h_in, G + Layout::norm1 + l * D);
+                dig_loop += dot32(d_h_in, w.x0[t]);
+                for (int i = 0; i < D; ++i) dmhc_pre += d_h_in[i] * (tp.s0_in[t][i] - tp.s1_in[t][i]);
+                for (int i = 0; i < D; i += 8) {
+                    __m256 vdhi = _mm256_loadu_ps(d_h_in + i);
+                    _mm256_storeu_ps(w.d_s0[t] + i, _mm256_fmadd_ps(vp0, vdhi, _mm256_loadu_ps(w.d_s0[t] + i)));
+                    _mm256_storeu_ps(w.d_s1[t] + i, _mm256_fmadd_ps(vp1, vdhi, _mm256_loadu_ps(w.d_s1[t] + i)));
+                    _mm256_storeu_ps(w.dx0[t]  + i, _mm256_fmadd_ps(vdhi, vig, _mm256_loadu_ps(w.dx0[t] + i)));
+                }
+            }
+            G[Layout::in_gate + l] += dig_loop;
+            G[Layout::mhc_pre + l] += dmhc_pre * p_pre * (1.0f - p_pre);
+        }
+
+        // 3. Input embedding backward (s0 starts at x0, h_cur for halting starts at x0)
+        for (int t = 0; t < T; ++t) {
+            int id = x_ids[t];
+            float* dst = g_tok_emb + id * D;
+            for (int i = 0; i < D; ++i) dst[i] += w.dx0[t][i] + w.d_s0[t][i] + w.d_h_cur[t][i];
+        }
+
+        return ce_sum;
+    }
+
+    // OrthoGrok v3: Per-Neuron Local Cosine-Gated Grokfast + Every-step 4-step NS on split Q/K/V/Proj/W1/W2
+    // + NorMuon per-row adaptivity + Cautious Weight Decay (CWD)
+    void orthogrok_step(const float* G, float lr_muon, float lr_adam, float wd_circuit, float wd_emb) {
+        opt_step++;
+        constexpr float grok_b = 0.94f;
+        constexpr float mu = 0.9f, b1 = 0.9f, b2 = 0.99f, b2_nm = 0.95f, eps = 1e-8f;
+        const float bc1 = 1.0f - std::pow(b1, static_cast<float>(opt_step));
+        const float bc2_sqrt = std::sqrt(1.0f - std::pow(b2, static_cast<float>(opt_step)));
+        const float bc2_nm = 1.0f - std::pow(b2_nm, static_cast<float>(opt_step));
+
+        // Global grad norm clipping at 1.0 (AVX2)
+        __m256 vgn = _mm256_setzero_ps();
+        int gi = 0;
+        for (; gi + 8 <= N_PARAMS; gi += 8) {
+            __m256 vg = _mm256_loadu_ps(G + gi);
+            vgn = _mm256_fmadd_ps(vg, vg, vgn);
+        }
+        float gnorm2 = hsum256(vgn);
+        for (; gi < N_PARAMS; ++gi) gnorm2 += G[gi] * G[gi];
+        float clip = gnorm2 > 1.0f ? (1.0f / std::sqrt(gnorm2)) : 1.0f;
+
+        // Flatten all 24 NorMuon slices (w_qkv:6, w_proj:2, w1:8, w2:8) and run in parallel across threads!
+        struct SliceDesc { int base; int rows; int cols; float grok_a_max; };
+        SliceDesc slices[24];
+        int n_sl = 0;
+        for (int b = 0; b < N_ATTN; ++b) {
+            for (int s = 0; s < 3; ++s) slices[n_sl++] = {Layout::w_qkv + (b * 3 + s) * D * D, D, D, 1.25f};
+            slices[n_sl++]                             = {Layout::w_proj + b * D * D,          D, D, 1.25f};
+        }
+        for (int s = 0; s < E; ++s) slices[n_sl++] = {Layout::w1     + s * D_EXP * D, D_EXP, D, 1.25f};
+        for (int s = 0; s < E; ++s) slices[n_sl++] = {Layout::w2     + s * D_EXP * D, D_EXP, D, 1.25f};
+
+        constexpr float rms_match = 0.45f;
+        #pragma omp parallel for num_threads(n_threads) schedule(static)
+        for (int si = 0; si < n_sl; ++si) {
+            const int base = slices[si].base;
+            const int rows = slices[si].rows;
+            const int cols = slices[si].cols;
+            const float grok_a_max = slices[si].grok_a_max;
+            alignas(32) float g_nes[32 * 32];
+            alignas(32) float upd[32 * 32];
+
+            for (int r = 0; r < rows; ++r) {
+                int row_off = base + r * cols;
+                float dot_ge = 0.0f, ng2 = 0.0f, ne2 = 0.0f;
+                for (int c = 0; c < cols; ++c) {
+                    int idx = row_off + c;
+                    float g = G[idx] * clip;
+                    float e_prev = grok_ema[idx];
+                    dot_ge += g * e_prev;
+                    ng2 += g * g;
+                    ne2 += e_prev * e_prev;
+                }
+                float cos_sim = dot_ge / (std::sqrt(ng2 * ne2) + 1e-8f);
+                float local_a = (cos_sim > 0.0f) ? (grok_a_max * cos_sim) : 0.0f;
+                for (int c = 0; c < cols; ++c) {
+                    int idx = row_off + c;
+                    float g = G[idx] * clip;
+                    grok_ema[idx] = grok_b * grok_ema[idx] + (1.0f - grok_b) * g;
+                    float gf = g + local_a * grok_ema[idx];
+                    opt_m[idx] = mu * opt_m[idx] + gf;
+                    g_nes[r * cols + c] = gf + mu * opt_m[idx];
+                }
+            }
+            newton_schulz_2d(upd, g_nes, rows, cols, 4);
+
+            float inv_cols = 1.0f / static_cast<float>(cols);
+            for (int r = 0; r < rows; ++r) {
+                float row_ms = 0.0f;
+                const float* ur = upd + r * cols;
+                for (int c = 0; c < cols; ++c) row_ms += ur[c] * ur[c];
+                row_ms *= inv_cols;
+
+                float vr = b2_nm * opt_v[base + r] + (1.0f - b2_nm) * row_ms;
+                opt_v[base + r] = vr;
+                float row_scale = rms_match / (std::sqrt(vr / bc2_nm) + 1e-7f);
+
+                int row_off = base + r * cols;
+                for (int c = 0; c < cols; ++c) {
+                    int idx = row_off + c;
+                    float u = ur[c] * row_scale;
+                    float p = params[idx];
+                    float wd_term = (u * p > 0.0f) ? (wd_circuit * p) : 0.0f;
+                    params[idx] = p - lr_muon * (u + wd_term);
+                }
+            }
+        }
+
+        // Per-chunk local cosine-gated Grokfast Adam (for embeddings per-token or scalar groups)
+        auto update_adam_chunked = [&](int off, int n_chunks, int chunk_sz, float wd, float grok_a_max) {
+            for (int ch = 0; ch < n_chunks; ++ch) {
+                int base = off + ch * chunk_sz;
+                float dot_ge = 0.0f, ng2 = 0.0f, ne2 = 0.0f;
+                for (int i = 0; i < chunk_sz; ++i) {
+                    int idx = base + i;
+                    float g = G[idx] * clip;
+                    float e_prev = grok_ema[idx];
+                    dot_ge += g * e_prev;
+                    ng2 += g * g;
+                    ne2 += e_prev * e_prev;
+                }
+                float cos_sim = dot_ge / (std::sqrt(ng2 * ne2) + 1e-8f);
+                float local_a = (cos_sim > 0.0f) ? (grok_a_max * cos_sim) : 0.0f;
+                for (int i = 0; i < chunk_sz; ++i) {
+                    int idx = base + i;
+                    float g = G[idx] * clip;
+                    grok_ema[idx] = grok_b * grok_ema[idx] + (1.0f - grok_b) * g;
+                    float gf = g + local_a * grok_ema[idx];
+                    opt_m[idx] = b1 * opt_m[idx] + (1.0f - b1) * gf;
+                    opt_v[idx] = b2 * opt_v[idx] + (1.0f - b2) * gf * gf;
+                    float u = (opt_m[idx] / bc1) / (std::sqrt(opt_v[idx]) / bc2_sqrt + eps);
+                    float p = params[idx];
+                    float wd_term = (wd > 0.0f && u * p > 0.0f) ? (wd * p) : 0.0f;
+                    params[idx] = p - lr_adam * (u + wd_term);
+                }
+            }
+        };
+
+        // Embeddings -> Per-Token Local Cosine-Gated Grokfast (max 0.50) + Cautious tiny WD
+        update_adam_chunked(Layout::tok_emb, V, D, wd_emb, 0.50f);
+
+        // Norms / Dynamic Attention / Per-Neuron SparseHarmonic / Self-Routing -> Semantic per-subsystem Local Grokfast
+        update_adam_chunked(Layout::norm1, 2 * L + 1, D, 0.0f, 1.0f);
+        update_adam_chunked(Layout::conv_w0, 1, Layout::q_norm - Layout::conv_w0, 0.0f, 1.0f);
+        update_adam_chunked(Layout::q_norm, 1, Layout::rel_bias - Layout::q_norm, 0.0f, 1.0f);
+        update_adam_chunked(Layout::rel_bias, N_ATTN * H, MAX_T, 0.0f, 0.75f);
+        update_adam_chunked(Layout::rho_loop_b, 1, Layout::w1 - Layout::rho_loop_b, 0.0f, 1.0f);
+        update_adam_chunked(Layout::sh_tau, 4, M, 0.0f, 1.0f);
+        update_adam_chunked(Layout::act_router, 1, Layout::loop_emb - Layout::act_router, 0.0f, 1.0f);
+        update_adam_chunked(Layout::loop_emb, L, D, 0.0f, 1.0f);
+        update_adam_chunked(Layout::self_route_w, 1, Layout::mhc_mix - Layout::self_route_w, 0.0f, 1.0f);
+        update_adam_chunked(Layout::mhc_mix, 1, Layout::mtp1_v - Layout::mhc_mix, 0.0f, 1.0f);
+        update_adam_chunked(Layout::mtp1_v, 1, Layout::TOTAL - Layout::mtp1_v, 0.0f, 0.75f);
+
+        // Block-specialized positional bounds: Block 0 (l=0,2,4) = free local/prev-tok [-2.5, +4.0], Block 1 (l=1,3,5) = global induction/copy [-0.5, +1.0]!
+        for (int b = 0; b < N_ATTN; ++b) {
+            float lo = (b == 0) ? -2.5f : -0.5f;
+            float hi = (b == 0) ?  4.0f :  1.0f;
+            for (int h = 0; h < H; ++h) {
+                float* rbh = params.data() + Layout::rel_bias + (b * H + h) * MAX_T;
+                for (int d = 0; d < MAX_T; ++d) rbh[d] = std::clamp(rbh[d], lo, hi);
+            }
+        }
+        // Protect high-frequency RoPE channels in Q/K RMSNorm across both attention blocks
+        for (int d = 0; d < N_ATTN * DH; ++d) {
+            params[Layout::q_norm + d] = std::clamp(params[Layout::q_norm + d], 0.65f, 2.0f);
+            params[Layout::k_norm + d] = std::clamp(params[Layout::k_norm + d], 0.65f, 2.0f);
+        }
+        // Keep 3-kernel attention balanced (prevent Softmax bias from drowning sparse kernels),
+        // bound sparse_margin & null-sink, and keep final-loop H0 ResFormer copy highway alive!
+        for (int i = 0; i < L * H; ++i) {
+            int off = Layout::rho_loop_b + i * 3;
+            params[off + 0] = std::clamp(params[off + 0], -2.5f, 0.85f); // Softmax cap
+            params[off + 1] = std::clamp(params[off + 1], -2.5f, 2.5f);  // SparseReLU
+            params[off + 2] = std::clamp(params[off + 2], -2.5f, 2.5f);  // MaxCenteredSparse
+            params[Layout::sparse_margin + i] = std::clamp(params[Layout::sparse_margin + i], -2.0f, 3.0f);
+            params[Layout::v_res_logit + i]   = std::clamp(params[Layout::v_res_logit + i], -4.0f, 4.0f);
+        }
+        // Floor final-loop Head 0 ResFormer V0 skip (>= 0.15) so copy highway never collapses to 0.00
+        params[Layout::v_res_logit + (L - 1) * H + 0] = std::max(params[Layout::v_res_logit + (L - 1) * H + 0], -1.7f);
+
+        // Keep per-neuron SparseHarmonic & routing biases in healthy numerical range
+        // Gentle positive-tau relaxation prevents one-way threshold ratchet & double-sparsity squeeze
+        for (int m = 0; m < M; ++m) {
+            float t_val = params[Layout::sh_tau + m];
+            if (t_val > 0.0f) t_val -= lr_adam * 0.05f * t_val;
+            params[Layout::sh_tau + m]   = std::clamp(t_val, -1.0f, 0.75f);
+            params[Layout::sh_gamma + m] = std::clamp(params[Layout::sh_gamma + m], -3.0f, 3.0f);
+            params[Layout::sh_omega + m] = std::clamp(params[Layout::sh_omega + m],  0.1f, 5.0f);
+            params[Layout::sh_kappa + m] = std::clamp(params[Layout::sh_kappa + m], -2.0f, 2.5f);
+        }
+        for (int i = 0; i < L * P_ACT; ++i) {
+            params[Layout::act_bias + i] = std::clamp(params[Layout::act_bias + i], 0.25f, 1.50f);
+        }
+        for (int i = 0; i < L * E; ++i) {
+            params[Layout::self_route_bias + i] = std::max(params[Layout::self_route_bias + i], -0.25f);
+        }
+        for (int l = 0; l < L; ++l) {
+            params[Layout::halt_bias + l] = std::min(params[Layout::halt_bias + l], -1.2f);
+            params[Layout::mhc_mix + l]   = std::clamp(params[Layout::mhc_mix + l], -2.2f, 2.2f);
+        }
+
+        // Update EMA shadow weights (ramping decay from 0.90 -> 0.995) with AVX2 (~0.02 ms)
+        float ema_d = std::min(0.995f, 1.0f - 1.0f / static_cast<float>(opt_step + 10));
+        float om_d = 1.0f - ema_d;
+        __m256 vd = _mm256_set1_ps(ema_d), vom = _mm256_set1_ps(om_d);
+        int i = 0;
+        for (; i + 8 <= N_PARAMS; i += 8) {
+            _mm256_storeu_ps(ema_params.data() + i,
+                _mm256_fmadd_ps(vd, _mm256_loadu_ps(ema_params.data() + i),
+                                _mm256_mul_ps(vom, _mm256_loadu_ps(params.data() + i))));
+        }
+        for (; i < N_PARAMS; ++i) ema_params[i] = ema_d * ema_params[i] + om_d * params[i];
+    }
+
+    void train_step(const int32_t* bx, const int32_t* by, const uint8_t* bm,
+                    int B, int T, float lr_muon, float lr_adam, float wd_circuit, float wd_emb,
+                    float* out_stats) {
+        float inv_B = 1.0f / static_cast<float>(B);
+
+        // Precompute T_eff and sort samples longest-first so dynamic OpenMP scheduling eliminates tail idle time!
+        int order[64];
+        int t_effs[64];
+        int n_ord = std::min(B, 64);
+        for (int b = 0; b < n_ord; ++b) {
+            const int32_t* x_row = bx + b * T;
+            int te = T;
+            while (te > 1 && x_row[te - 1] == 0) --te;
+            t_effs[b] = te;
+            order[b] = b;
+        }
+        std::sort(order, order + n_ord, [&](int a, int b) { return t_effs[a] > t_effs[b]; });
+
+        float ce_total = 0.0f, af_total = 0.0f, depth_total = 0.0f;
+        float* G0 = t_grads[0].data();
+
+        #pragma omp parallel num_threads(n_threads) reduction(+:ce_total, af_total, depth_total)
+        {
+            int tid = omp_get_thread_num();
+            SampleWorkspace& w = ws[tid];
+            float* G = t_grads[tid].data();
+            std::memset(G, 0, sizeof(float) * N_PARAMS);
+
+            #pragma omp for schedule(dynamic, 1)
+            for (int idx = 0; idx < B; ++idx) {
+                int b = (idx < n_ord) ? order[idx] : idx;
+                const int32_t* x_row = bx + b * T;
+                const int32_t* y_row = by + b * T;
+                const uint8_t* m_row = bm + b * T;
+                int T_eff = (idx < n_ord) ? t_effs[b] : T;
+                if (idx >= n_ord) { while (T_eff > 1 && x_row[T_eff - 1] == 0) --T_eff; }
+                int sample_mask = 0;
+                for (int t = 0; t < T_eff; ++t) sample_mask += m_row[t];
+                float inv_sm = inv_B / static_cast<float>(std::max(1, sample_mask));
+                float l1 = 0.0f, af = 0.0f, dp = 0.0f;
+                forward_sample(x_row, T_eff, w, l1, af, dp, nullptr, m_row);
+                float ce_b = backward_sample(x_row, y_row, m_row, T_eff, inv_sm, inv_B, w, G);
+                ce_total += ce_b / static_cast<float>(std::max(1, sample_mask));
+                af_total += af;
+                depth_total += dp;
+            }
+
+            // Parallel AVX2 thread-gradient reduction into t_grads[0]
+            #pragma omp for schedule(static)
+            for (int i = 0; i < N_PARAMS; i += 8) {
+                if (i + 8 <= N_PARAMS) {
+                    __m256 acc = _mm256_loadu_ps(G0 + i);
+                    for (int th = 1; th < n_threads; ++th) {
+                        acc = _mm256_add_ps(acc, _mm256_loadu_ps(t_grads[th].data() + i));
+                    }
+                    _mm256_storeu_ps(G0 + i, acc);
+                } else {
+                    for (int k = i; k < N_PARAMS; ++k) {
+                        for (int th = 1; th < n_threads; ++th) G0[k] += t_grads[th][k];
+                    }
+                }
+            }
+        }
+
+        float af_mean = af_total * inv_B;
+        if (af_mean > target_active_frac) lambda_l1 = std::min(lambda_l1 * 1.005f, 0.15f);
+        else                              lambda_l1 = std::max(lambda_l1 * 0.995f, 1e-4f);
+
+        orthogrok_step(G0, lr_muon, lr_adam, wd_circuit, wd_emb);
+
+        float rho_m = 0.0f;
+        for (int i = 0; i < L * H; ++i) {
+            int off = Layout::rho_loop_b + i * 3;
+            float z0 = params[off + 0], z1 = params[off + 1], z2 = params[off + 2];
+            float zm = std::max(z0, std::max(z1, z2));
+            float e0 = fast_exp(z0 - zm), e1 = fast_exp(z1 - zm), e2 = fast_exp(z2 - zm);
+            rho_m += e0 / (e0 + e1 + e2);
+        }
+        out_stats[0] = ce_total * inv_B;
+        out_stats[1] = af_mean * static_cast<float>(E);
+        out_stats[2] = depth_total * inv_B;
+        out_stats[3] = rho_m / static_cast<float>(L * H);
+    }
+
+    void eval_diag(const int32_t* bx, const int32_t* by, const uint8_t* bm,
+                   int B, int T, bool collect_diag, bool use_ema, DiagResult* out) {
+        std::memset(out, 0, sizeof(DiagResult));
+        const float* P_eval = use_ema ? ema_params.data() : params.data();
+        float ok_c = 0, tot_c = 0, ok_e = 0, tot_e = 0;
+        float k_sum = 0, z_sum = 0, d_sum = 0, ent_sum = 0, az_sum = 0, rho_sum = 0, vg_sum = 0, cg_sum = 0, shd_sum = 0;
+        float le[L][P_ACT] = {};
+        float lr[L] = {};
+        float eu[E] = {};
+
+        #pragma omp parallel num_threads(n_threads)
+        {
+            int tid = omp_get_thread_num();
+            SampleWorkspace& w = ws[tid];
+
+            float l_okc = 0, l_totc = 0, l_oke = 0, l_tote = 0;
+            float l_k = 0, l_z = 0, l_d = 0, l_ent = 0, l_az = 0, l_rho = 0, l_vg = 0, l_cg = 0, l_shd = 0;
+            float l_le[L][P_ACT] = {};
+            float l_lr[L] = {};
+            float l_eu[E] = {};
+
+            #pragma omp for schedule(static)
+            for (int b = 0; b < B; ++b) {
+                const int32_t* xr = bx + b * T;
+                const int32_t* yr = by + b * T;
+                const uint8_t* mr = bm + b * T;
+                int T_eff = T;
+                while (T_eff > 1 && xr[T_eff - 1] == 0) --T_eff;
+                float l1, af, dp;
+                forward_sample(xr, T_eff, w, l1, af, dp, P_eval, mr);
+
+                bool all_ok = true;
+                for (int t = 0; t < T_eff; ++t) {
+                    if (!mr[t]) continue;
+                    int pred = 0;
+                    float best = w.logits[t][0];
+                    for (int v = 1; v < V; ++v) {
+                        if (w.logits[t][v] > best) { best = w.logits[t][v]; pred = v; }
+                    }
+                    l_totc += 1.0f;
+                    if (pred == yr[t]) l_okc += 1.0f;
+                    else all_ok = false;
+
+                    if (collect_diag) {
+                        float td = 0.0f;
+                        for (int l = 0; l < L; ++l) td += static_cast<float>(l + 1) * w.tape[l].w_exit[t];
+                        l_d += td;
+
+                        for (int l = 0; l < L; ++l) {
+                            const LoopTape& tp = w.tape[l];
+                            int k_cnt = 0;
+                            for (int e = 0; e < E; ++e) {
+                                if (tp.gates[t][e] > 0.0f) { k_cnt++; l_eu[e] += 1.0f; }
+                            }
+                            l_k += static_cast<float>(k_cnt);
+                            if (k_cnt == 0) l_z += 1.0f;
+
+                            // 3-Primitive Activation energy share (AdaptSH, SiLU, BiMul)
+                            float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f;
+                            int dead = 0;
+                            float w0 = tp.w_act[t][0], w1a = tp.w_act[t][1], w2a = tp.w_act[t][2];
+                            const float* p_tau = P_eval + Layout::sh_tau;
+                            const float* p_gam = P_eval + Layout::sh_gamma;
+                            const float* p_omg = P_eval + Layout::sh_omega;
+                            const float* p_kap = P_eval + Layout::sh_kappa;
+                            for (int m = 0; m < M; ++m) {
+                                float zp = tp.z_pre[t][m];
+                                float r = zp - p_tau[m];
+                                if (r <= 0.0f) { r = 0.0f; dead++; }
+                                float rc = r < 4.0f ? r : 4.0f;
+                                float p0 = r * (1.0f + p_gam[m] * std::sin(p_omg[m] * zp) + fast_softplus(p_kap[m]) * rc);
+                                float p1 = zp * tp.sig_z[t][m];
+                                int pair_m = m ^ 1;
+                                float p2 = zp * (tp.z_pre[t][pair_m] * tp.sig_z[t][pair_m]);
+                                float c0 = w0 * p0;
+                                float c1 = w1a * p1;
+                                float c2 = w2a * p2;
+                                e0 += c0 * c0;
+                                e1 += c1 * c1;
+                                e2 += c2 * c2;
+                            }
+                            float r0 = std::sqrt(e0 / M), r1 = std::sqrt(e1 / M), r2 = std::sqrt(e2 / M);
+                            float rs = r0 + r1 + r2 + 1e-8f;
+                            l_le[l][0] += r0 / rs;
+                            l_le[l][1] += r1 / rs;
+                            l_le[l][2] += r2 / rs;
+                            l_shd += static_cast<float>(dead) / static_cast<float>(M);
+
+                            // Attention entropy, zero frac, dynamic Softmax share (rho), gates
+                            float ent_h = 0.0f, az_h = 0.0f, rho_h = 0.0f, vg_h = 0.0f;
+                            for (int h = 0; h < H; ++h) {
+                                int zc = 0;
+                                float kw0 = tp.dyn_kw[h][t][0];
+                                float kw1 = tp.dyn_kw[h][t][1];
+                                float kw2 = tp.dyn_kw[h][t][2];
+                                const float* psm_r = w.attn_psm(l, h, t, T_eff);
+                                const float* psp_r = w.attn_psp(l, h, t, T_eff);
+                                const float* pmc_r = w.attn_pmc(l, h, t, T_eff);
+                                for (int j = 0; j <= t; ++j) {
+                                    float a = kw0 * psm_r[j] + kw1 * psp_r[j] + kw2 * pmc_r[j];
+                                    if (a < 1e-4f) zc++;
+                                    if (a > 1e-9f) ent_h -= a * std::log2(a);
+                                }
+                                az_h += static_cast<float>(zc) / static_cast<float>(t + 1);
+                                rho_h += kw0;
+                                vg_h += tp.v_gate[t][h];
+                            }
+                            l_ent += ent_h / H;
+                            l_az  += az_h / H;
+                            l_rho += rho_h / H;
+                            l_lr[l] += rho_h / H;
+                            l_vg  += vg_h / H;
+                            l_cg  += tp.c_gate[t];
+                        }
+                    }
+                }
+                l_tote += 1.0f;
+                if (all_ok) l_oke += 1.0f;
+            }
+
+            #pragma omp critical
+            {
+                ok_c += l_okc; tot_c += l_totc; ok_e += l_oke; tot_e += l_tote;
+                k_sum += l_k; z_sum += l_z; d_sum += l_d;
+                ent_sum += l_ent; az_sum += l_az; rho_sum += l_rho; vg_sum += l_vg; cg_sum += l_cg; shd_sum += l_shd;
+                for (int l = 0; l < L; ++l) {
+                    lr[l] += l_lr[l];
+                    for (int p = 0; p < P_ACT; ++p) le[l][p] += l_le[l][p];
+                }
+                for (int e = 0; e < E; ++e) eu[e] += l_eu[e];
+            }
+        }
+
+        out->ok_chars = ok_c;
+        out->tot_chars = tot_c;
+        out->ok_ex = ok_e;
+        out->tot_ex = tot_e;
+        if (collect_diag && tot_c > 0.0f) {
+            float denom = tot_c * static_cast<float>(L);
+            out->k_mean = k_sum / denom;
+            out->zero_exp_pct = (z_sum / denom) * 100.0f;
+            out->depth_mean = d_sum / tot_c;
+            out->attn_ent = ent_sum / denom;
+            out->attn_zero_pct = (az_sum / denom) * 100.0f;
+            out->attn_rho = rho_sum / denom;
+            out->val_gate_pct = (vg_sum / denom) * 100.0f;
+            out->conv_gate_pct = (cg_sum / denom) * 100.0f;
+            out->sh_dead_pct = (shd_sum / denom) * 100.0f;
+            for (int l = 0; l < L; ++l) {
+                out->loop_rho[l] = lr[l] / tot_c;
+                for (int p = 0; p < P_ACT; ++p) {
+                    out->loop_energy[l][p] = (le[l][p] / tot_c) * 100.0f;
+                    out->task_energy[p] += out->loop_energy[l][p] / L;
+                }
+            }
+            for (int e = 0; e < E; ++e) out->exp_usage[e] = (eu[e] / denom) * 100.0f;
+        }
+    }
+
+    // Incremental single-token forward at position `t` (bit-exact with forward_sample, 30x-50x faster!)
+    void forward_token_cached(int32_t tok_id, int t, KVCache& kv, const float* P,
+                              float* out_logits, bool compute_logits) const {
+        const float* tok_emb = P + Layout::tok_emb;
+        alignas(32) float x0[D], s0[D], s1[D], h_cur[D], h_final[D];
+        std::memcpy(x0, tok_emb + tok_id * D, sizeof(float) * D);
+        std::memcpy(s0, x0, sizeof(float) * D);
+        std::memset(s1, 0, sizeof(float) * D);
+        std::memcpy(h_cur, x0, sizeof(float) * D);
+        std::memset(h_final, 0, sizeof(float) * D);
+
+        float survival = 1.0f;
+        alignas(32) float h_cand_hist[L][D];
+        alignas(32) float prev_energy[E] = {};
+        alignas(32) float kap_sp[M];
+        for (int m = 0; m < M; ++m) kap_sp[m] = fast_softplus(P[Layout::sh_kappa + m]);
+
+        float alpha_log[N_ATTN][H];
+        for (int b = 0; b < N_ATTN; ++b)
+            for (int h = 0; h < H; ++h)
+                alpha_log[b][h] = fast_softplus(P[Layout::log_alpha + b * H + h]);
+
+        const __m256 v_zero = _mm256_setzero_ps();
+        const __m256 v_one  = _mm256_set1_ps(1.0f);
+        const __m256 v_four = _mm256_set1_ps(4.0f);
+        const __m256 v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+
+        const float* cw0 = P + Layout::conv_w0;
+        const float* cw1 = P + Layout::conv_w1;
+        const float* cw2 = P + Layout::conv_w2;
+        const float* cg_w = P + Layout::conv_gate;
+        const float* w1 = P + Layout::w1;
+        const float* w2 = P + Layout::w2;
+        const float* tau = P + Layout::sh_tau;
+        const float* gam = P + Layout::sh_gamma;
+        const float* omg = P + Layout::sh_omega;
+        const float* ar_w = P + Layout::act_router;
+        const float* sr_w = P + Layout::self_route_w;
+
+        for (int l = 0; l < L; ++l) {
+            const int blk = l & 1;
+            const float* w_qkv = P + Layout::w_qkv + blk * (3 * D * D);
+            const float* rel_b = P + Layout::rel_bias + blk * (H * MAX_T);
+            const float* dot_w = P + Layout::dot_w + blk * (H * D);
+            const float* dist_w = P + Layout::dist_w + blk * (H * D);
+            const float* rho_w = P + Layout::rho_w + blk * (H * 2 * D);
+            const float* vg_w = P + Layout::val_gate_w + blk * (H * D);
+            const float* vg_b = P + Layout::val_gate_b + blk * H;
+            const float* w_proj = P + Layout::w_proj + blk * (D * D);
+            const float* qn_w = P + Layout::q_norm + blk * DH;
+            const float* kn_w = P + Layout::k_norm + blk * DH;
+
+            alignas(32) float h_prev[D], h_in[D], n1_out[D];
+            std::memcpy(h_prev, h_cur, sizeof(float) * D);
+            __m256 vig = _mm256_set1_ps(P[Layout::in_gate + l]);
+            float p_pre = fast_sigmoid(P[Layout::mhc_pre + l]);
+            __m256 vp0 = _mm256_set1_ps(p_pre), vp1 = _mm256_set1_ps(1.0f - p_pre);
+            for (int i = 0; i < D; i += 8) {
+                __m256 h_st = _mm256_fmadd_ps(vp0, _mm256_loadu_ps(s0 + i), _mm256_mul_ps(vp1, _mm256_loadu_ps(s1 + i)));
+                _mm256_storeu_ps(h_in + i, _mm256_fmadd_ps(vig, _mm256_loadu_ps(x0 + i), h_st));
+            }
+            float n1_inv;
+            rmsnorm_fwd32(h_in, P + Layout::norm1 + l * D, n1_out, n1_inv);
+
+            // QKV projection + 3-tap causal conv using 2-slot ring buffer
+            __m256 x0v = _mm256_loadu_ps(n1_out),      x1v = _mm256_loadu_ps(n1_out + 8);
+            __m256 x2v = _mm256_loadu_ps(n1_out + 16), x3v = _mm256_loadu_ps(n1_out + 24);
+            alignas(32) float qr_t[3 * D];
+            for (int r = 0; r < 3 * D; r += 4) dot32_4rows(w_qkv + r * D, x0v, x1v, x2v, x3v, qr_t + r);
+
+            float cg = fast_sigmoid(dot32(cg_w, n1_out) + P[Layout::conv_loop_bias + l]);
+            __m256 vcg = _mm256_set1_ps(cg), vom_cg = _mm256_set1_ps(1.0f - cg);
+            alignas(32) float qkv_v[3 * D];
+            const float* prev1 = kv.qkv_prev[l][(t - 1) & 1];
+            const float* prev2 = kv.qkv_prev[l][t & 1];
+            for (int r = 0; r < 3 * D; r += 8) {
+                __m256 raw0 = _mm256_loadu_ps(qr_t + r);
+                __m256 cv = _mm256_mul_ps(raw0, _mm256_loadu_ps(cw2 + r));
+                if (t >= 1) cv = _mm256_fmadd_ps(_mm256_loadu_ps(prev1 + r), _mm256_loadu_ps(cw1 + r), cv);
+                if (t >= 2) cv = _mm256_fmadd_ps(_mm256_loadu_ps(prev2 + r), _mm256_loadu_ps(cw0 + r), cv);
+                _mm256_storeu_ps(qkv_v + r, _mm256_fmadd_ps(vcg, cv, _mm256_mul_ps(vom_cg, raw0)));
+            }
+            std::memcpy(kv.qkv_prev[l][t & 1], qr_t, sizeof(float) * (3 * D));
+
+            // Per-Head ResFormer V0 residual + QK-RMSNorm + RoPE + 3-Kernel Dynamic Attention
+            const float* sp_th = P + Layout::sparse_theta + l * H;
+            const float* sp_mg = P + Layout::sparse_margin + l * H;
+            const float* sp_qd = P + Layout::sparse_quad + l * H;
+            const float* dot_lb = P + Layout::dot_loop_b + l * H;
+            const float* dist_lb = P + Layout::dist_loop_b + l * H;
+            const float* rho_lb = P + Layout::rho_loop_b + l * H * 3;
+
+            alignas(32) float attn_v[D];
+            alignas(32) float sc_buf[MAX_T], psm_buf[MAX_T], psp_buf[MAX_T], pmc_buf[MAX_T];
+
+            for (int h = 0; h < H; ++h) {
+                float vr = (l == 0) ? 0.0f : fast_sigmoid(P[Layout::v_res_logit + l * H + h]);
+                __m256 vvr = _mm256_set1_ps(vr), vom_vr = _mm256_set1_ps(1.0f - vr);
+
+                alignas(32) float qn[DH], kn[DH], q_rot[DH];
+                float qi_inv, ki_inv;
+                rmsnorm_fwd16(qkv_v + h * DH,     qn_w, qn, qi_inv);
+                rmsnorm_fwd16(qkv_v + D + h * DH, kn_w, kn, ki_inv);
+                float* kr_t = kv.k_rot[l][h][t];
+                for (int p = 0; p < DH / 2; ++p) {
+                    float cs = tables.rope_cos[t][p], sn = tables.rope_sin[t][p];
+                    q_rot[2 * p]     = qn[2 * p] * cs - qn[2 * p + 1] * sn;
+                    q_rot[2 * p + 1] = qn[2 * p] * sn + qn[2 * p + 1] * cs;
+                    kr_t[2 * p]      = kn[2 * p] * cs - kn[2 * p + 1] * sn;
+                    kr_t[2 * p + 1]  = kn[2 * p] * sn + kn[2 * p + 1] * cs;
+                }
+                for (int k = 0; k < DH; k += 8) {
+                    __m256 v_raw = _mm256_loadu_ps(qkv_v + 2 * D + h * DH + k);
+                    if (l == 0) {
+                        _mm256_storeu_ps(kv.v_mat[0][h][t] + k, v_raw);
+                    } else {
+                        _mm256_storeu_ps(kv.v_mat[l][h][t] + k,
+                            _mm256_fmadd_ps(vvr, _mm256_loadu_ps(kv.v_mat[0][h][t] + k), _mm256_mul_ps(vom_vr, v_raw)));
+                    }
+                }
+
+                float dot_v = dot_lb[h] + dot32(dot_w + h * D, n1_out);
+                float ds = fast_softplus(dist_lb[h] + dot32(dist_w + h * D, n1_out));
+                const float* rlb_h = rho_lb + h * 3;
+                float z0 = rlb_h[0];
+                float z1 = rlb_h[1] + dot32(rho_w + (h * 2 + 0) * D, n1_out);
+                float z2 = rlb_h[2] + dot32(rho_w + (h * 2 + 1) * D, n1_out);
+                float zm = std::max(z0, std::max(z1, z2));
+                float e0 = fast_exp(z0 - zm), e1 = fast_exp(z1 - zm), e2 = fast_exp(z2 - zm);
+                float inv_ez = 1.0f / (e0 + e1 + e2);
+                float w0 = e0 * inv_ez, w1 = e1 * inv_ez, w2 = e2 * inv_ez;
+
+                float dot_c = (dot_v + ds * (2.0f * INV_SQRT_DH)) * INV_SQRT_DH;
+                float temp = (1.0f + alpha_log[blk][h] * tables.log_pos[t]) * INV_SQRT_DH;
+                float qk_s = dot_c * temp;
+                float db_t = (-2.0f * ds) * temp;
+                const float* rbh = rel_b + h * MAX_T;
+
+                float max_tok = -1e30f;
+                for (int j = 0; j <= t; ++j) {
+                    float qk = dot16(q_rot, kv.k_rot[l][h][j]);
+                    float sc = qk * qk_s + db_t + rbh[t - j];
+                    sc_buf[j] = sc;
+                    if (sc > max_tok) max_tok = sc;
+                }
+
+                float aq_h = fast_sigmoid(sp_qd[h]);
+                float one_m_aq_h = 1.0f - aq_h;
+                float margin_h = fast_softplus(sp_mg[h]) + 0.1f;
+                float mc_shift = margin_h - max_tok;
+
+                __m256 vmax = _mm256_set1_ps(max_tok);
+                __m256 v_spth = _mm256_set1_ps(sp_th[h]);
+                __m256 vmcsh = _mm256_set1_ps(mc_shift);
+                __m256 v_aq = _mm256_set1_ps(aq_h);
+                __m256 v_omaq = _mm256_set1_ps(one_m_aq_h);
+                __m256 vsm_sum = v_zero, vsp_sum = v_zero, vmc_sum = v_zero;
+                int j = 0;
+                for (; j + 8 <= t + 1; j += 8) {
+                    __m256 sc = _mm256_loadu_ps(sc_buf + j);
+                    __m256 ex = fast_exp8(_mm256_sub_ps(sc, vmax));
+                    _mm256_storeu_ps(psm_buf + j, ex);
+                    vsm_sum = _mm256_add_ps(vsm_sum, ex);
+                    __m256 rs = _mm256_max_ps(v_zero, _mm256_sub_ps(sc, v_spth));
+                    __m256 raw = _mm256_mul_ps(rs, _mm256_fmadd_ps(v_aq, rs, v_omaq));
+                    _mm256_storeu_ps(psp_buf + j, raw);
+                    vsp_sum = _mm256_add_ps(vsp_sum, raw);
+                    __m256 rc = _mm256_max_ps(v_zero, _mm256_add_ps(sc, vmcsh));
+                    __m256 raw_c = _mm256_mul_ps(rc, _mm256_fmadd_ps(v_aq, rc, v_omaq));
+                    _mm256_storeu_ps(pmc_buf + j, raw_c);
+                    vmc_sum = _mm256_add_ps(vmc_sum, raw_c);
+                }
+                float sm_sum = hsum256(vsm_sum);
+                float sp_sum = hsum256(vsp_sum);
+                float mc_sum = hsum256(vmc_sum);
+                for (; j <= t; ++j) {
+                    float sc = sc_buf[j];
+                    float ex = fast_exp(sc - max_tok);
+                    psm_buf[j] = ex; sm_sum += ex;
+                    float rs = sc - sp_th[h];
+                    rs = rs > 0.0f ? rs : 0.0f;
+                    float raw = rs * (one_m_aq_h + aq_h * rs);
+                    psp_buf[j] = raw; sp_sum += raw;
+                    float rc = sc + mc_shift;
+                    rc = rc > 0.0f ? rc : 0.0f;
+                    float raw_c = rc * (one_m_aq_h + aq_h * rc);
+                    pmc_buf[j] = raw_c; mc_sum += raw_c;
+                }
+
+                float inv_sm = 1.0f / sm_sum;
+                float inv_sp = 1.0f / (sp_sum + 1e-6f);
+                float inv_mc = 1.0f / (mc_sum + 1e-6f);
+                __m256 v_acc0 = v_zero, v_acc1 = v_zero;
+                for (int jj = 0; jj <= t; ++jj) {
+                    __m256 va = _mm256_set1_ps(w0 * (psm_buf[jj] * inv_sm) + w1 * (psp_buf[jj] * inv_sp) + w2 * (pmc_buf[jj] * inv_mc));
+                    v_acc0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(kv.v_mat[l][h][jj]), v_acc0);
+                    v_acc1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(kv.v_mat[l][h][jj] + 8), v_acc1);
+                }
+                __m256 vvg = _mm256_set1_ps(fast_sigmoid(dot32(vg_w + h * D, n1_out) + vg_b[h]));
+                _mm256_storeu_ps(attn_v + h * DH,     _mm256_mul_ps(v_acc0, vvg));
+                _mm256_storeu_ps(attn_v + h * DH + 8, _mm256_mul_ps(v_acc1, vvg));
+            }
+
+            // Proj + residual + RMSNorm2
+            __m256 g0 = _mm256_loadu_ps(attn_v),      g1 = _mm256_loadu_ps(attn_v + 8);
+            __m256 g2 = _mm256_loadu_ps(attn_v + 16), g3 = _mm256_loadu_ps(attn_v + 24);
+            alignas(32) float proj_o[D], h_mid[D], x_norm[D];
+            for (int i = 0; i < D; i += 4) dot32_4rows(w_proj + i * D, g0, g1, g2, g3, proj_o + i);
+            __m256 vrs = _mm256_set1_ps(RES_SCALE);
+            for (int i = 0; i < D; i += 8) {
+                _mm256_storeu_ps(h_mid + i, _mm256_fmadd_ps(vrs, _mm256_loadu_ps(proj_o + i), _mm256_loadu_ps(h_in + i)));
+            }
+            float n2_inv;
+            rmsnorm_fwd32(h_mid, P + Layout::norm2 + l * D, x_norm, n2_inv);
+
+            // Self-Routing Micro-MoE + 3-Primitive DynAct
+            const float* ar_b = P + Layout::act_bias + l * P_ACT;
+            const float* lemb = P + Layout::loop_emb + l * D;
+            const float* sr_b = P + Layout::self_route_bias + l * E;
+            alignas(32) float x_cond[D];
+            for (int i = 0; i < D; i += 8) {
+                _mm256_storeu_ps(x_cond + i, _mm256_add_ps(_mm256_loadu_ps(x_norm + i), _mm256_loadu_ps(lemb + i)));
+            }
+            float wa[P_ACT];
+            for (int p = 0; p < P_ACT; ++p) {
+                float ap = dot32(ar_w + p * D, x_cond) + ar_b[p];
+                wa[p] = (ap > 0.0f ? ap : 0.0f) * INV_SQRT_3;
+            }
+            __m256 vw0 = _mm256_set1_ps(wa[0]), vw1 = _mm256_set1_ps(wa[1]), vw2 = _mm256_set1_ps(wa[2]);
+
+            float gates[E];
+            if (l > 0) {
+                for (int e = 0; e < E; ++e) {
+                    float gp = sr_b[e];
+                    for (int j = 0; j < E; ++j) gp += prev_energy[j] * sr_w[j * E + e];
+                    gates[e] = gp > 0.0f ? gp : 0.0f;
+                }
+            }
+
+            __m256 xn0 = _mm256_loadu_ps(x_norm),      xn1 = _mm256_loadu_ps(x_norm + 8);
+            __m256 xn2 = _mm256_loadu_ps(x_norm + 16), xn3 = _mm256_loadu_ps(x_norm + 24);
+            alignas(32) float z_act[M];
+            alignas(32) float cur_energy[E];
+
+            for (int e = 0; e < E; ++e) {
+                int base = e * D_EXP;
+                if (l == L - 1 && gates[e] == 0.0f) {
+                    cur_energy[e] = 0.0f;
+                    continue;
+                }
+                alignas(32) float zp[D_EXP];
+                for (int k = 0; k < D_EXP; k += 4) dot32_4rows(w1 + (base + k) * D, xn0, xn1, xn2, xn3, zp + k);
+                __m256 vesum = v_zero;
+                for (int k = 0; k < D_EXP; k += 8) {
+                    int m = base + k;
+                    __m256 vz = _mm256_loadu_ps(zp + k);
+                    __m256 vr = _mm256_max_ps(v_zero, _mm256_sub_ps(vz, _mm256_loadu_ps(tau + m)));
+                    __m256 vrc = _mm256_min_ps(vr, v_four);
+                    __m256 vsn, vcs;
+                    fast_sincos8(_mm256_mul_ps(_mm256_loadu_ps(omg + m), vz), vsn, vcs);
+                    __m256 vinner = _mm256_fmadd_ps(_mm256_loadu_ps(gam + m), vsn,
+                                    _mm256_fmadd_ps(_mm256_loadu_ps(kap_sp + m), vrc, v_one));
+                    __m256 vp0 = _mm256_mul_ps(vr, vinner);
+                    __m256 vp1 = _mm256_mul_ps(vz, fast_sigmoid8(vz));
+                    __m256 vp2 = _mm256_mul_ps(vz, _mm256_permute_ps(vp1, 0xB1));
+                    __m256 vza = _mm256_fmadd_ps(vw0, vp0, _mm256_fmadd_ps(vw1, vp1, _mm256_mul_ps(vw2, vp2)));
+                    _mm256_storeu_ps(z_act + m, vza);
+                    vesum = _mm256_add_ps(vesum, _mm256_and_ps(vza, v_abs_mask));
+                }
+                cur_energy[e] = hsum256(vesum) * (1.0f / static_cast<float>(D_EXP));
+            }
+            std::memcpy(prev_energy, cur_energy, sizeof(float) * E);
+
+            if (l == 0) {
+                for (int e = 0; e < E; ++e) {
+                    float gp = sr_b[e];
+                    for (int j = 0; j < E; ++j) gp += cur_energy[j] * sr_w[j * E + e];
+                    gates[e] = gp > 0.0f ? gp : 0.0f;
+                }
+            }
+
+            __m256 mo0 = v_zero, mo1 = v_zero, mo2 = v_zero, mo3 = v_zero;
+            for (int e = 0; e < E; ++e) {
+                float g = gates[e];
+                if (g == 0.0f) continue;
+                int base = e * D_EXP;
+                for (int k = 0; k < D_EXP; ++k) {
+                    int m = base + k;
+                    __m256 vzg = _mm256_set1_ps(z_act[m] * g);
+                    const float* wr = w2 + m * D;
+                    mo0 = _mm256_fmadd_ps(vzg, _mm256_loadu_ps(wr),      mo0);
+                    mo1 = _mm256_fmadd_ps(vzg, _mm256_loadu_ps(wr + 8),  mo1);
+                    mo2 = _mm256_fmadd_ps(vzg, _mm256_loadu_ps(wr + 16), mo2);
+                    mo3 = _mm256_fmadd_ps(vzg, _mm256_loadu_ps(wr + 24), mo3);
+                }
+            }
+            __m256 vms = _mm256_set1_ps(RES_SCALE * INV_SQRT_E);
+            float a_mix = fast_sigmoid(P[Layout::mhc_mix + l]);
+            float g0_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 0]);
+            float g1_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 1]);
+            float r_rd  = fast_sigmoid(P[Layout::mhc_read + l]);
+            __m256 vam = _mm256_set1_ps(a_mix), vom_a = _mm256_set1_ps(1.0f - a_mix);
+            __m256 vg0 = _mm256_set1_ps(g0_p),  vg1   = _mm256_set1_ps(g1_p);
+            __m256 vrd = _mm256_set1_ps(r_rd),  vom_r = _mm256_set1_ps(1.0f - r_rd);
+
+            __m256 mos[4] = {mo0, mo1, mo2, mo3};
+            for (int q = 0; q < 4; ++q) {
+                int off = q * 8;
+                __m256 h_blk = _mm256_fmadd_ps(vms, mos[q], _mm256_loadu_ps(h_mid + off));
+                __m256 dlt   = _mm256_sub_ps(h_blk, _mm256_loadu_ps(h_in + off));
+                __m256 vs0   = _mm256_loadu_ps(s0 + off);
+                __m256 vs1   = _mm256_loadu_ps(s1 + off);
+                __m256 ns0   = _mm256_fmadd_ps(vg0, dlt, _mm256_fmadd_ps(vom_a, vs0, _mm256_mul_ps(vam, vs1)));
+                __m256 ns1   = _mm256_fmadd_ps(vg1, dlt, _mm256_fmadd_ps(vam,   vs0, _mm256_mul_ps(vom_a, vs1)));
+                _mm256_storeu_ps(s0 + off, ns0);
+                _mm256_storeu_ps(s1 + off, ns1);
+                _mm256_storeu_ps(h_cand_hist[l] + off, _mm256_fmadd_ps(vrd, ns0, _mm256_mul_ps(vom_r, ns1)));
+            }
+
+            // Cross-loop skip mixing
+            alignas(32) float h_out_l[D];
+            if (l == 0) {
+                std::memcpy(h_out_l, h_cand_hist[0], sizeof(float) * D);
+            } else {
+                const float* lm = P + Layout::loop_mix + l * L;
+                float mx = -1e30f;
+                for (int j = 0; j <= l; ++j) if (lm[j] > mx) mx = lm[j];
+                float mw[L], sm = 0.0f;
+                for (int j = 0; j <= l; ++j) { mw[j] = fast_exp(lm[j] - mx); sm += mw[j]; }
+                for (int j = 0; j <= l; ++j) mw[j] /= sm;
+                __m256 o0 = v_zero, o1 = v_zero, o2 = v_zero, o3 = v_zero;
+                for (int j = 0; j <= l; ++j) {
+                    __m256 vmw = _mm256_set1_ps(mw[j]);
+                    o0 = _mm256_fmadd_ps(vmw, _mm256_loadu_ps(h_cand_hist[j]),      o0);
+                    o1 = _mm256_fmadd_ps(vmw, _mm256_loadu_ps(h_cand_hist[j] + 8),  o1);
+                    o2 = _mm256_fmadd_ps(vmw, _mm256_loadu_ps(h_cand_hist[j] + 16), o2);
+                    o3 = _mm256_fmadd_ps(vmw, _mm256_loadu_ps(h_cand_hist[j] + 24), o3);
+                }
+                _mm256_storeu_ps(h_out_l, o0); _mm256_storeu_ps(h_out_l + 8, o1);
+                _mm256_storeu_ps(h_out_l + 16, o2); _mm256_storeu_ps(h_out_l + 24, o3);
+            }
+
+            // State-delta halting
+            float w_ex;
+            if (l < L - 1) {
+                __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(h_out_l),      _mm256_loadu_ps(h_prev));
+                __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(h_out_l + 8),  _mm256_loadu_ps(h_prev + 8));
+                __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(h_out_l + 16), _mm256_loadu_ps(h_prev + 16));
+                __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(h_out_l + 24), _mm256_loadu_ps(h_prev + 24));
+                float d2s = hsum256(_mm256_add_ps(_mm256_fmadd_ps(d2, d2, _mm256_mul_ps(d0, d0)),
+                                                  _mm256_fmadd_ps(d3, d3, _mm256_mul_ps(d1, d1))));
+                float sd = std::sqrt(d2s * (1.0f / 32.0f) + 1e-6f);
+                float ph = fast_sigmoid(P[Layout::halt_bias + l] - fast_softplus(P[Layout::halt_delta_scale + l]) * sd);
+                w_ex = survival * ph;
+                survival *= (1.0f - ph);
+            } else {
+                w_ex = survival;
+            }
+            axpy32(h_final, h_out_l, w_ex);
+            std::memcpy(h_cur, h_out_l, sizeof(float) * D);
+        }
+
+        if (compute_logits) {
+            alignas(32) float nf_out[D];
+            float nf_inv;
+            rmsnorm_fwd32(h_final, P + Layout::norm_f, nf_out, nf_inv);
+            __m256 nf0 = _mm256_loadu_ps(nf_out),      nf1 = _mm256_loadu_ps(nf_out + 8);
+            __m256 nf2 = _mm256_loadu_ps(nf_out + 16), nf3 = _mm256_loadu_ps(nf_out + 24);
+            int v = 0;
+            for (; v + 4 <= V; v += 4) dot32_4rows(tok_emb + v * D, nf0, nf1, nf2, nf3, out_logits + v);
+            for (; v < V; ++v) out_logits[v] = dot32(tok_emb + v * D, nf_out);
+        }
+    }
+
+    int generate(const int32_t* prompt, int p_len, int32_t* out_ids, int max_new, int eos_id, bool use_ema) {
+        int plen = std::min(p_len, MAX_T - 1);
+        const float* P_gen = use_ema ? ema_params.data() : params.data();
+        KVCache& kv = kv_ws[0];
+        alignas(32) float lg[V];
+        for (int t = 0; t < plen; ++t) {
+            forward_token_cached(prompt[t], t, kv, P_gen, lg, t == plen - 1);
+        }
+        int cur = plen;
+        int gen = 0;
+        for (int s = 0; s < max_new && cur < MAX_T; ++s) {
+            int best = 0;
+            float bv = lg[0];
+            for (int v = 1; v < V; ++v) {
+                if (lg[v] > bv) { bv = lg[v]; best = v; }
+            }
+            if (best == eos_id) break;
+            out_ids[gen++] = best;
+            if (s + 1 < max_new && cur < MAX_T) {
+                forward_token_cached(best, cur, kv, P_gen, lg, true);
+            }
+            ++cur;
+        }
+        return gen;
+    }
+
+    // Snapshot current EMA weights as the frozen reference policy & sync live params to EMA
+    void snapshot_ref(bool sync_params_to_ema) {
+        if (sync_params_to_ema) {
+            std::memcpy(params.data(), ema_params.data(), sizeof(float) * N_PARAMS);
+        }
+        std::memcpy(ref_params.data(), ema_params.data(), sizeof(float) * N_PARAMS);
+        // Reset optimizer moments gently for clean post-training phase
+        std::fill(grok_ema.begin(), grok_ema.end(), 0.0f);
+        std::fill(opt_m.begin(), opt_m.end(), 0.0f);
+    }
+
+    // Fast OpenMP exact-match per-sample scanner (for online hard-example mining!)
+    void eval_exact_mask(const int32_t* bx, const int32_t* by, const uint8_t* bm,
+                         int B, int T, bool use_ema, uint8_t* out_ok) {
+        const float* P_eval = use_ema ? ema_params.data() : params.data();
+        #pragma omp parallel num_threads(n_threads)
+        {
+            int tid = omp_get_thread_num();
+            SampleWorkspace& w = ws[tid];
+            #pragma omp for schedule(dynamic, 4)
+            for (int b = 0; b < B; ++b) {
+                const int32_t* xr = bx + b * T;
+                const int32_t* yr = by + b * T;
+                const uint8_t* mr = bm + b * T;
+                int T_eff = T;
+                while (T_eff > 1 && xr[T_eff - 1] == 0) --T_eff;
+                float l1, af, dp;
+                forward_sample(xr, T_eff, w, l1, af, dp, P_eval, mr);
+                bool ok = true;
+                for (int t = 0; t < T_eff; ++t) {
+                    if (!mr[t]) continue;
+                    int pred = 0;
+                    float best = w.logits[t][0];
+                    for (int v = 1; v < V; ++v) {
+                        if (w.logits[t][v] > best) { best = w.logits[t][v]; pred = v; }
+                    }
+                    if (pred != yr[t]) { ok = false; break; }
+                }
+                out_ok[b] = ok ? 1 : 0;
+            }
+        }
+    }
+
+    // Ultra-fast KV-Cached OpenMP autoregressive temperature rollouts (prefill prompt ONCE per group!)
+    void sample_rollouts(const int32_t* prompts, const int32_t* p_lens, int B, int p_stride,
+                         int G, int max_new, int eos_id, float temp, uint32_t seed,
+                         int32_t* out_ids, int32_t* out_lens) {
+        const float inv_t = 1.0f / std::max(0.05f, temp);
+        const float* P_pol = params.data();
+        #pragma omp parallel num_threads(n_threads)
+        {
+            int tid = omp_get_thread_num();
+            KVCache& kv_base = kv_base_ws[tid];
+            KVCache& kv = kv_ws[tid];
+            alignas(32) float base_lg[V];
+            alignas(32) float lg[V];
+            float probs[V];
+
+            #pragma omp for schedule(dynamic, 1)
+            for (int b = 0; b < B; ++b) {
+                int plen = std::min(p_lens[b], MAX_T - 1);
+                const int32_t* pr = prompts + b * p_stride;
+                // Prefill shared prompt ONCE for all G rollouts!
+                for (int t = 0; t < plen; ++t) {
+                    forward_token_cached(pr[t], t, kv_base, P_pol, base_lg, t == plen - 1);
+                }
+
+                for (int g = 0; g < G; ++g) {
+                    int idx = b * G + g;
+                    // Copy 4.6 KB conv ring buffer + active KV prefix [0..plen-1]
+                    std::memcpy(kv.qkv_prev, kv_base.qkv_prev, sizeof(kv.qkv_prev));
+                    for (int l = 0; l < L; ++l) {
+                        for (int h = 0; h < H; ++h) {
+                            std::memcpy(kv.k_rot[l][h][0], kv_base.k_rot[l][h][0], sizeof(float) * plen * DH);
+                            std::memcpy(kv.v_mat[l][h][0], kv_base.v_mat[l][h][0], sizeof(float) * plen * DH);
+                        }
+                    }
+                    std::memcpy(lg, base_lg, sizeof(float) * V);
+
+                    int cur = plen;
+                    int gen = 0;
+                    int32_t* dst = out_ids + idx * max_new;
+                    std::mt19937 rng(seed + static_cast<uint32_t>(idx) * 2654435761u);
+                    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+
+                    for (int s = 0; s < max_new && cur < MAX_T; ++s) {
+                        float mx = lg[0];
+                        for (int v = 1; v < V; ++v) if (lg[v] > mx) mx = lg[v];
+                        float sm = 0.0f;
+                        for (int v = 0; v < V; ++v) {
+                            float e = fast_exp((lg[v] - mx) * inv_t);
+                            probs[v] = e;
+                            sm += e;
+                        }
+                        float r = u01(rng) * sm;
+                        float acc = 0.0f;
+                        int tok = V - 1;
+                        for (int v = 0; v < V; ++v) {
+                            acc += probs[v];
+                            if (acc >= r) { tok = v; break; }
+                        }
+                        dst[gen++] = tok;
+                        if (tok == eos_id) break;
+                        if (s + 1 < max_new && cur < MAX_T) {
+                            forward_token_cached(tok, cur, kv, P_pol, lg, true);
+                        }
+                        ++cur;
+                    }
+                    out_lens[idx] = gen;
+                }
+            }
+        }
+    }
+
+    // Unified Post-Training Step: Per-Sample Signed Weights (SFT + GRPO RLVR) + L2 Reference Anchor
+    void posttrain_step(const int32_t* bx, const int32_t* by, const uint8_t* bm,
+                        const float* sample_weights, int B, int T,
+                        float lr_muon, float lr_adam, float wd_circuit, float wd_emb, float beta_kl,
+                        float* out_stats) {
+        const float inv_B = 1.0f / static_cast<float>(std::max(1, B));
+        for (int th = 0; th < n_threads; ++th) std::fill(t_grads[th].begin(), t_grads[th].end(), 0.0f);
+
+        int t_effs[128];
+        int order[128];
+        const int n_ord = std::min(B, 128);
+        for (int b = 0; b < n_ord; ++b) {
+            const int32_t* x_row = bx + b * T;
+            int te = T;
+            while (te > 1 && x_row[te - 1] == 0) --te;
+            t_effs[b] = te;
+            order[b] = b;
+        }
+        std::sort(order, order + n_ord, [&](int a, int c) { return t_effs[a] > t_effs[c]; });
+
+        float ce_total = 0.0f, af_total = 0.0f, depth_total = 0.0f;
+        int pos_cnt = 0;
+        #pragma omp parallel num_threads(n_threads) reduction(+:ce_total, af_total, depth_total, pos_cnt)
+        {
+            int tid = omp_get_thread_num();
+            SampleWorkspace& w = ws[tid];
+            float* G = t_grads[tid].data();
+
+            #pragma omp for schedule(dynamic, 1)
+            for (int idx = 0; idx < B; ++idx) {
+                int b = (idx < n_ord) ? order[idx] : idx;
+                float sw = sample_weights[b];
+                if (std::fabs(sw) < 1e-6f) continue;
+                const int32_t* x_row = bx + b * T;
+                const int32_t* y_row = by + b * T;
+                const uint8_t* m_row = bm + b * T;
+                int T_eff = (idx < n_ord) ? t_effs[b] : T;
+                if (idx >= n_ord) { while (T_eff > 1 && x_row[T_eff - 1] == 0) --T_eff; }
+                int sample_mask = 0;
+                for (int t = 0; t < T_eff; ++t) sample_mask += m_row[t];
+                float inv_sm = sw / static_cast<float>(std::max(1, sample_mask));
+                float reg_w = (sw > 0.0f) ? (inv_B * 0.5f) : 0.0f;
+                float l1 = 0.0f, af = 0.0f, dp = 0.0f;
+                forward_sample(x_row, T_eff, w, l1, af, dp, nullptr, m_row);
+                float ce_b = backward_sample(x_row, y_row, m_row, T_eff, inv_sm, reg_w, w, G);
+                if (sw > 0.0f) {
+                    ce_total += ce_b / static_cast<float>(std::max(1, sample_mask));
+                    pos_cnt += 1;
+                }
+                af_total += af;
+                depth_total += dp;
+            }
+        }
+
+        // AVX2 thread-gradient reduction into t_grads[0]
+        float* G0 = t_grads[0].data();
+        for (int th = 1; th < n_threads; ++th) {
+            const float* Gt = t_grads[th].data();
+            int i = 0;
+            for (; i + 8 <= N_PARAMS; i += 8) {
+                _mm256_storeu_ps(G0 + i, _mm256_add_ps(_mm256_loadu_ps(G0 + i), _mm256_loadu_ps(Gt + i)));
+            }
+            for (; i < N_PARAMS; ++i) G0[i] += Gt[i];
+        }
+
+        // Reference Policy KL/Anchor regularization: G0 += beta_kl * (params - ref_params)
+        if (beta_kl > 0.0f) {
+            __m256 vb = _mm256_set1_ps(beta_kl);
+            int i = 0;
+            for (; i + 8 <= N_PARAMS; i += 8) {
+                __m256 diff = _mm256_sub_ps(_mm256_loadu_ps(params.data() + i), _mm256_loadu_ps(ref_params.data() + i));
+                _mm256_storeu_ps(G0 + i, _mm256_fmadd_ps(vb, diff, _mm256_loadu_ps(G0 + i)));
+            }
+            for (; i < N_PARAMS; ++i) G0[i] += beta_kl * (params[i] - ref_params[i]);
+        }
+
+        orthogrok_step(G0, lr_muon, lr_adam, wd_circuit, wd_emb);
+
+        float rho_m = 0.0f;
+        for (int i = 0; i < L * H; ++i) {
+            int off = Layout::rho_loop_b + i * 3;
+            float z0 = params[off + 0], z1 = params[off + 1], z2 = params[off + 2];
+            float zm = std::max(z0, std::max(z1, z2));
+            float e0 = fast_exp(z0 - zm), e1 = fast_exp(z1 - zm), e2 = fast_exp(z2 - zm);
+            rho_m += e0 / (e0 + e1 + e2);
+        }
+        out_stats[0] = (pos_cnt > 0) ? (ce_total / static_cast<float>(pos_cnt)) : 0.0f;
+        out_stats[1] = (af_total * inv_B) * static_cast<float>(E);
+        out_stats[2] = depth_total * inv_B;
+        out_stats[3] = rho_m / static_cast<float>(L * H);
+    }
+};
+
+} // namespace loom
+
+// ---------------- C ABI Exports for Python ctypes ----------------
+extern "C" {
+
+void* loom_create(uint32_t seed, int threads) { return new loom::Engine(seed, threads); }
+void loom_destroy(void* ptr) { delete static_cast<loom::Engine*>(ptr); }
+int loom_n_params() { return loom::Layout::TOTAL; }
+
+void loom_train_step(void* ptr, const int32_t* bx, const int32_t* by, const uint8_t* bm,
+                     int B, int T, float lr_muon, float lr_adam, float wd_circuit, float wd_emb,
+                     float* out_stats) {
+    static_cast<loom::Engine*>(ptr)->train_step(bx, by, bm, B, T, lr_muon, lr_adam, wd_circuit, wd_emb, out_stats);
+}
+
+void loom_snapshot_ref(void* ptr, int sync_params_to_ema) {
+    static_cast<loom::Engine*>(ptr)->snapshot_ref(sync_params_to_ema != 0);
+}
+
+void loom_eval_exact_mask(void* ptr, const int32_t* bx, const int32_t* by, const uint8_t* bm,
+                          int B, int T, int use_ema, uint8_t* out_ok) {
+    static_cast<loom::Engine*>(ptr)->eval_exact_mask(bx, by, bm, B, T, use_ema != 0, out_ok);
+}
+
+void loom_sample_rollouts(void* ptr, const int32_t* prompts, const int32_t* p_lens, int B, int p_stride,
+                          int G, int max_new, int eos_id, float temp, uint32_t seed,
+                          int32_t* out_ids, int32_t* out_lens) {
+    static_cast<loom::Engine*>(ptr)->sample_rollouts(prompts, p_lens, B, p_stride, G, max_new, eos_id, temp, seed, out_ids, out_lens);
+}
+
+void loom_posttrain_step(void* ptr, const int32_t* bx, const int32_t* by, const uint8_t* bm,
+                         const float* sample_weights, int B, int T,
+                         float lr_muon, float lr_adam, float wd_circuit, float wd_emb, float beta_kl,
+                         float* out_stats) {
+    static_cast<loom::Engine*>(ptr)->posttrain_step(bx, by, bm, sample_weights, B, T, lr_muon, lr_adam, wd_circuit, wd_emb, beta_kl, out_stats);
+}
+
+void loom_eval_diag(void* ptr, const int32_t* bx, const int32_t* by, const uint8_t* bm,
+                    int B, int T, int collect_diag, int use_ema, loom::DiagResult* out) {
+    static_cast<loom::Engine*>(ptr)->eval_diag(bx, by, bm, B, T, collect_diag != 0, use_ema != 0, out);
+}
+
+int loom_generate(void* ptr, const int32_t* prompt, int p_len, int32_t* out_ids, int max_new, int eos_id, int use_ema) {
+    return static_cast<loom::Engine*>(ptr)->generate(prompt, p_len, out_ids, max_new, eos_id, use_ema != 0);
+}
+
+float* loom_params_ptr(void* ptr)   { return static_cast<loom::Engine*>(ptr)->params.data(); }
+float* loom_ema_ptr(void* ptr)      { return static_cast<loom::Engine*>(ptr)->ema_params.data(); }
+float* loom_grok_ptr(void* ptr)     { return static_cast<loom::Engine*>(ptr)->grok_ema.data(); }
+float* loom_opt_m_ptr(void* ptr)    { return static_cast<loom::Engine*>(ptr)->opt_m.data(); }
+float* loom_opt_v_ptr(void* ptr)    { return static_cast<loom::Engine*>(ptr)->opt_v.data(); }
+int    loom_get_step(void* ptr)     { return static_cast<loom::Engine*>(ptr)->opt_step; }
+float  loom_get_lam(void* ptr)      { return static_cast<loom::Engine*>(ptr)->lambda_l1; }
+void   loom_set_state(void* ptr, int step, float lam) {
+    auto* e = static_cast<loom::Engine*>(ptr);
+    e->opt_step = step;
+    e->lambda_l1 = lam;
+}
+
+void loom_get_custom_stats(void* ptr, int use_ema, float* out_buf) {
+    // Packs 66 floats: tau(3), gamma(3), omega(3), kappa(3), dot(4), dist(4), rho_sm(4), quad(4),
+    // v_res(10 = L1..L5 x H0..H1), mhc_mix(6), mhc_read(6), rho_sp(4), rho_mc(4), margin(4), sink(4)
+    auto* e = static_cast<loom::Engine*>(ptr);
+    const float* P = use_ema ? e->ema_params.data() : e->params.data();
+    auto stat3 = [&](int off, int n, bool sp, int dst) {
+        float mn = 1e30f, mx = -1e30f, sm = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            float v = sp ? loom::fast_softplus(P[off + i]) : P[off + i];
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+            sm += v;
+        }
+        out_buf[dst] = mn; out_buf[dst + 1] = sm / n; out_buf[dst + 2] = mx;
+    };
+    stat3(loom::Layout::sh_tau,   loom::M, false, 0);
+    stat3(loom::Layout::sh_gamma, loom::M, false, 3);
+    stat3(loom::Layout::sh_omega, loom::M, false, 6);
+    stat3(loom::Layout::sh_kappa, loom::M, true,  9);
+    for (int blk = 0; blk < loom::N_ATTN; ++blk) {
+        for (int h = 0; h < loom::H; ++h) {
+            float ds = 0, dists = 0, r_sm = 0, r_sp = 0, r_mc = 0, qd = 0, mg = 0;
+            int cnt = 0;
+            for (int l = blk; l < loom::L; l += loom::N_ATTN) {
+                ds    += P[loom::Layout::dot_loop_b + l * loom::H + h];
+                dists += loom::fast_softplus(P[loom::Layout::dist_loop_b + l * loom::H + h]);
+                int roff = loom::Layout::rho_loop_b + (l * loom::H + h) * 3;
+                float z0 = P[roff + 0], z1 = P[roff + 1], z2 = P[roff + 2];
+                float zm = std::max(z0, std::max(z1, z2));
+                float e0 = loom::fast_exp(z0 - zm), e1 = loom::fast_exp(z1 - zm), e2 = loom::fast_exp(z2 - zm);
+                float inv_e = 1.0f / (e0 + e1 + e2);
+                r_sm += e0 * inv_e;
+                r_sp += e1 * inv_e;
+                r_mc += e2 * inv_e;
+                qd   += loom::fast_sigmoid(P[loom::Layout::sparse_quad + l * loom::H + h]);
+                mg   += loom::fast_softplus(P[loom::Layout::sparse_margin + l * loom::H + h]) + 0.1f;
+                cnt++;
+            }
+            int slot = blk * loom::H + h;
+            out_buf[12 + slot] = ds / cnt;
+            out_buf[16 + slot] = dists / cnt;
+            out_buf[20 + slot] = r_sm / cnt;
+            out_buf[24 + slot] = qd / cnt;
+            out_buf[50 + slot] = r_sp / cnt;
+            out_buf[54 + slot] = r_mc / cnt;
+            out_buf[58 + slot] = mg / cnt;
+        }
+    }
+    for (int l = 1; l < loom::L; ++l) {
+        for (int h = 0; h < loom::H; ++h) {
+            out_buf[28 + (l - 1) * loom::H + h] = loom::fast_sigmoid(P[loom::Layout::v_res_logit + l * loom::H + h]);
+        }
+    }
+    for (int l = 0; l < loom::L; ++l) {
+        out_buf[38 + l] = loom::fast_sigmoid(P[loom::Layout::mhc_mix + l]);
+        out_buf[44 + l] = loom::fast_sigmoid(P[loom::Layout::mhc_read + l]);
+    }
+}
+
+} // extern "C"

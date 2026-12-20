@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+*.so
+*.pt
+*.log
+
+# Ignore intermediate experiment checkpoints, keep only the 2 final 93 KB champions
+checkpoint*.npz
+!checkpoint_chat_3kern_150k.npz
+!checkpoint_chat_rlvr2026.npz

@@ -1,0 +1,219 @@
+# DynActReLOOM: Extreme Parameter Efficiency in a 23.3k-Parameter Pure Neural Recurrent Language Model
+
+**Author:** Youcef Neifer  
+**Date:** December 2026  
+**Code & Pretrained Weights:** [backend.cpp](backend.cpp), [model.py](model.py), [train.py](train.py), [dataset.py](dataset.py), [tokenizer.py](tokenizer.py)
+
+---
+
+## Abstract
+
+We investigate the lower bound of parameter count required for a pure neural, character-level language model to exhibit generalizable in-context memory, symbolic reasoning, and algorithmic string manipulation—without hash tables, retrieval augmentation, or external tools. Under a strict budget of **`23,280` total parameters** (`22,256` active inference parameters; **93 KB** in float32) and a character vocabulary of $V = 87$, we design **DynActReLOOM**: a 6-loop recurrent architecture combining **2 alternating attention blocks** ($H = 2, d_h = 16$), **3-kernel dynamic attention** (blending Softmax, uncentered SparseReLU, and shift-invariant Max-Centered SparseReLU per loop and per input), **per-head ResFormer $V^{(0)}$ value residuals**, **Manifold-Constrained Hyper-Connections (`mHC`, $n=2$)**, and a **self-routed 8-expert Micro-MoE** equipped with **per-neuron adaptive SparseHarmonic activations**.
+
+Implemented from scratch in a zero-dependency **C++26 AVX2/FMA + OpenMP** backend (`14.8 ms/step` on 4 CPU cores) and trained with **OrthoGrok** (spectral Newton-Schulz orthogonalization + semantic cosine-gated Local Grokfast) on a **386,388-dialogue, strictly zero-leakage conversational benchmark**, our `23,280`-parameter model achieves **`0.381` cross-entropy** at 50,000 steps—nearly **2× lower loss** than an apples-to-apples **`23,424`-parameter Vanilla Llama-style Transformer** (`0.729` CE, `0.0%` OOD memory, `0.8%` OOD string, `2.9%` OOD logic). Extended smoothly to 150,000 steps (`0.340` CE) and post-trained with a **2026 RLVR stack** (**Dr. GRPO + DAPO Dynamic Sampling & Clip-Higher + Multi-Criteria Deterministic Rubric + Token-Diff Negative Masking**), our 93 KB model reaches **`86.7%`** OOD single-fact memory (`80–90%` multi-fact), **`100.0%`** OOD even/odd parity, **`64.0%`** OOD numeric comparison, **`51.4%`** OOD 3-hop transitive reasoning, and **`64.2%`** (`65.0%` peak) OOD string manipulation—while honestly documenting the remaining 93 KB capacity ceilings on world-fact memorization and multi-digit carry arithmetic.
+
+---
+
+## 1. Introduction & Design Constraints
+
+Modern language models typically rely on hundreds of millions to hundreds of billions of parameters to acquire in-context copying, symbolic logic, and multi-turn conversational tracking. Even compact baselines such as *TinyStories-1M* (`1,000,000` parameters) remain over **40× larger** than the sub-100 KB regime. This thesis asks a focused scientific question:
+
+> *How far can architectural inductive bias, recurrent depth, adaptive attention/activation kernels, spectral optimization, and verifiable reinforcement learning push a pure neural language model constrained to **`~23,000` parameters**?*
+
+To ensure every result reflects genuine neural generalization rather than engineering shortcuts, we enforce five strict constraints throughout:
+
+1. **Hard Parameter Budget:** $\le 23,400$ total parameters (`23,280` final; `22,256` active at inference).
+2. **Pure Neural Only:** Zero hash tables, zero external memory banks, zero RAG, zero symbolic calculators.
+3. **Strict Character-Level Tokenization:** $V = 87$ (lowercase, uppercase, digits, punctuation, whitespace, BOS/EOS), sequence length $T \le 128$.
+4. **100% Label-Free Training Rules:** No task-ID conditioning or task-specific routing supervision; the model must infer intent solely from raw character streams.
+5. **Strictly Zero-Leakage OOD Evaluation:** Disjoint entity names, unseen numbers/pairs, unseen words, and held-out phrasing templates across all `780` evaluation dialogues.
+
+---
+
+## 2. Architecture: DynActReLOOM (`23,280` Parameters)
+
+```mermaid
+flowchart TD
+    X["Character Input Tokens (V=87, T<=128)"] --> E["Tied Token Embedding (D=32)"]
+    E --> S["mHC 2-Stream State (s0, s1)"]
+    S --> L["Recurrent Loop l = 0..5 (Depth L=6)"]
+    subgraph LoopBody["Loop l Body (blk = l mod 2)"]
+        direction TB
+        N1["Per-Loop FiLM RMSNorm1 + Input Gate"] --> QKV["Block blk QKV Proj + Gated 3-Tap Causal Conv"]
+        QKV --> VRES["Per-Head ResFormer V0 Skip: v_res[l, h]"]
+        QKV --> QK["QK-RMSNorm + 8-Pair RoPE (H=2, DH=16)"]
+        QK --> ATTN["3-Kernel Dynamic Attn (SM + SpReLU + MaxCenterSp)"]
+        VRES --> ATTN
+        ATTN --> N2["Val-Gate + Out Proj + Per-Loop RMSNorm2"]
+        N2 --> MOE["Self-Routed Micro-MoE (E=8, D_EXP=16, M=128)"]
+        MOE --> ACT["3-Primitive Input-Adaptive Act (AdaptSH + SiLU + BiMul)"]
+        ACT --> MHC["Birkhoff Doubly-Stochastic mHC Update + Adaptive Halt"]
+    end
+    L --> LoopBody
+    LoopBody -->|"l < 5"| L
+    LoopBody -->|"Weighted Exit / Final"| NF["Final RMSNorm + Tied LM Head (+ MTP-2 Train-Only)"]
+```
+
+### 2.1 Alternating 2-Block Recurrent Attention ($N_{\text{attn}} = 2, L = 6, H = 2, d_h = 16$)
+
+A core finding of our ablations is that a single weight-tied attention block ($N_{\text{attn}} = 1, H = 4, d_h = 8$) struggles to form 2-layer induction heads because the same projection matrices must simultaneously act as a *local previous-token head* and a *global content-matching copy head*. Splitting attention into **2 alternating blocks** (`blk = l & 1`) while widening heads to $H = 2, d_h = 16$ (8 RoPE frequency pairs) unlocked true 2-layer induction:
+
+- **Block 0 ($l \in \{0, 2, 4\}$):** Local & previous-token mixer with unconstrained relative position bias $b_{\text{rel}} \in [-2.5, +4.0]$.
+- **Block 1 ($l \in \{1, 3, 5\}$):** Global induction & copy block with bounded positional bias $b_{\text{rel}} \in [-0.5, +1.0]$, forcing reliance on content-based $Q \cdot K$ matching.
+
+### 2.2 3-Kernel Dynamic Attention
+
+For each loop $l$, head $h$, and query position $i$, raw attention scores combine content dot-product, RBF distance scaling, log-position temperature, and relative bias. Rather than committing to a single dense Softmax kernel, each token dynamically blends **three** normalized attention kernels via a per-loop, per-input 3-way router $(w_0, w_1, w_2) = \text{softmax}(z_0, z_1, z_2)$:
+
+1. **Kernel 0 — Softmax ($w_0$):** $\text{psm}_j = \frac{\exp(s_j - s_{\max})}{\sum_k \exp(s_k - s_{\max})}$, providing smooth early $Q/K$ gradient flow. Its loop bias is upper-bounded ($b_0 \le 0.85$) to prevent late-training Softmax takeover.
+2. **Kernel 1 — Uncentered SparseReLU ($w_1$):** $r_j = \max(0, s_j - \theta_{l,h})$, shaped by a learned linear-quadratic blend $\phi(r) = r((1 - \alpha_q) + \alpha_q r)$ and normalized.
+3. **Kernel 2 — Max-Centered SparseReLU ($w_2$):**
+   $$r^{\text{mc}}_j = \max\!\big(0,\; (s_j - \max_k s_k) + m_{l,h}\big), \quad m_{l,h} = \text{softplus}(\mu_{l,h}) + 0.1$$
+   Unlike uncentered SparseReLU, Kernel 2 is **100% shift-invariant** and **guaranteed non-dead** on the argmax key ($r^{\text{mc}}_{\arg\max} = m_{l,h} > 0$), while assigning exact hard zero (`0.0`) to every key more than $m_{l,h}$ below the peak.
+
+The blended attention weight is $a_{i,j} = w_0 \text{psm}_j + w_1 \text{psp}_j + w_2 \text{pmc}_j$. By softmax shift-invariance, only 2 input-dependent projections (`w1, w2`) plus 3 per-loop biases are required, achieving full 3-way expressiveness with minimal parameter overhead.
+
+### 2.3 Per-Head ResFormer $V^{(0)}$ Value Residuals
+
+For loops $l \ge 1$ and each head $h \in \{0, 1\}$, we blend Loop 0 raw values $V^{(0)}$ directly into $V^{(l)}$:
+$$V^{(l)}_{h,t} = \sigma(\nu_{l,h}) V^{(0)}_{h,t} + (1 - \sigma(\nu_{l,h})) V^{(l,\text{raw})}_{h,t}$$
+Crucially, making $\nu_{l,h}$ **per-head** (with a small floor $\nu_{5,0} \ge -1.7 \implies \sigma \ge 0.15$ on final-loop Head 0) allows the model to spontaneously specialize into **Head 0 = exact character-copy highway ($\alpha = 0.96$)** and **Head 1 = abstract semantic/reasoning mixer ($\alpha = 0.19$)**.
+
+### 2.4 Manifold-Constrained Hyper-Connections (`mHC`), Self-Routed MoE & Adaptive Activations
+
+- **mHC ($n=2$):** Maintains two residual streams $(s_0, s_1)$ mixed via a Birkhoff doubly-stochastic $2\times 2$ matrix (`+30` params), preventing representation collapse across 6 recurrent loops.
+- **Self-Routed Micro-MoE ($E = 8, d_{\text{exp}} = 16, M = 128$):** Instead of a separate router network, each expert's L2 activation energy routes the *next* loop's sparse expert gates via a compact $8 \times 8$ interaction matrix (`self_route_w`).
+- **3-Primitive Per-Input Activation (`DynAct3`):** Blends per-neuron **Adaptive SparseHarmonic** ($\text{ReLU}(z - \tau_m)(1 + \gamma_m \sin(\omega_m z) + \kappa_m \text{clip}(r, 4))$), **SiLU**, and pairwise **BiMul (SwiGLU)** per token and per loop.
+- **Training-Only `MTP-2`:** Two low-rank ($r = 8$) multi-token prediction heads (`+1,024` training-only params, zero inference cost) provide denser future-character supervision.
+
+### 2.5 Exact Parameter Breakdown
+
+| Subsystem | Shape / Spec | Parameters | Share |
+|---|---|---:|---:|
+| Tied Token Embeddings + Norms (`tok_emb`, `norm1/2/f`) | $87\times 32 + (2L+1)\times 32$ | `3,200` | 13.7% |
+| 2 Alternating Attention Blocks (`w_qkv`, `w_proj`) | $2 \times (3D^2 + D^2)$ | `8,192` | 35.2% |
+| Gated 3-Tap Causal Conv + QK-Norm + 3-Kernel Dynamic Attn + Per-Head `v_res` | `conv`, `rel_bias`, `dot/dist/rho_w`, `val_gate`, `v_res` | `1,978` | 8.5% |
+| Self-Routed 8-Expert MoE (`w1`, `w2`) | $2 \times 8 \times 16 \times 32$ | `8,192` | 35.2% |
+| Per-Neuron SparseHarmonic + `DynAct3` + Loop Emb + Self-Route + Halt + `mHC` | `tau/gam/omg/kap`, `act_router`, `loop_emb`, `mhc` | `1,024` | 4.4% |
+| Training-Only `MTP-2` Heads (discarded at inference) | $2 \times (2 \times 8 \times 32)$ | `1,024` | 4.4% |
+| **Total (Active Inference)** | | **`23,280` (`22,256`)** | **100%** |
+
+---
+
+## 3. Systems Engineering & Optimization (`OrthoGrok` + C++26)
+
+Training 150,000+ recurrent steps on CPU requires eliminating Python overhead and memory bottlenecks:
+
+- **Native C++26 AVX2/FMA + OpenMP Backend ([backend.cpp](backend.cpp)):** Zero heap allocations per step; T-packed L2-resident attention arena; 4-token register-blocked SGEMM; 4-key unrolled AVX2 $d_h=16$ $Q\cdot K$ dot products; longest-first dynamic OpenMP batch scheduling. Achieves **`14.8 ms/step`** (`B = 16`, `L = 6` loops) on 4 CPU threads.
+- **OrthoGrok Optimizer:** Applies **24 parallel Newton-Schulz spectral orthogonalization slices (NorMuon)** to all 2D weight matrices (`w_qkv`, `w_proj`, `w1`, `w2`), paired with **semantic per-subsystem cosine-gated Local Grokfast Adam** on embeddings, norms, dynamic attention kernels, and per-neuron activation parameters, plus cautious weight decay and EMA shadow weights ($\beta_{\text{ema}} \to 0.995$).
+
+---
+
+## 4. Zero-Leakage 10×-Diversity Conversational Dataset
+
+To test true generalization rather than template memorization, we construct `build_chatbot_dataset(seed=42)` in [dataset.py](dataset.py): **`386,388` unique training dialogues** (`~2.07` epochs over 50k steps at `B=16`) and **`780` strictly disjoint OOD evaluation dialogues**:
+
+| Bucket | Train Dialogues | OOD Eval | Diversity & Zero-Leakage Guarantee |
+|---|---:|---:|---|
+| `know` | `65,571` | `130` | 420 real-world facts (100 capitals, 60 elements, 60 creators, 200 science/tech concepts) × 28 openers & 12–14 phrasings; held-out phrasing templates |
+| `memory` | `75,000` | `120` | 10 attributes, 60k+ disjoint entities; 90 single-fact + 30 multi-fact 2-turn dialogues |
+| `math` | `75,392` | `200` | 40+ natural-English phrasings across `+`, `-`, `*`, `/`; strictly disjoint `(op, a, b)` pairs |
+| `logic` | `75,000` | `170` | 50 numeric compare, 50 even/odd, 70 3-entity transitive chains (4 orderings); disjoint values & entities |
+| `string` | `51,000` | `120` | 30 phrasings × 6 ops (`reverse`, `first`, `last`, `second`, `length`, `vowels`) over 17k disjoint words |
+| `social` | `44,425` | `40` | 60 social intents × 12+ openers/wrappers; held-out phrasing |
+
+---
+
+## 5. Experimental Results & Ablations
+
+### 5.1 Apples-to-Apples Ruler: Vanilla Llama (`23,424` params) vs. DynActReLOOM (`23,280` params)
+
+To establish a rigorous baseline, we implemented and trained a modern **Vanilla Llama-style Transformer** (`2` independent layers, $D = 32, H = 2, d_h = 16$, RoPE, Pre-RMSNorm, Causal Softmax, SwiGLU $d_{\text{ff}} = 64$, tied embeddings, AdamW + WSD + EMA) in [benchmarks/vanilla_baseline.cpp](benchmarks/vanilla_baseline.cpp) on the **exact same 386,388-dialogue dataset** for **50,000 steps**. Note that the vanilla baseline has **`+144` MORE parameters** than our model.
+
+| Metric (Zero-Leakage OOD) | Vanilla Llama (`23,424`p) @ 50k | **DynActReLOOM (`23,280`p) @ 50k** | **DynActReLOOM @ 150k** | **+ 2026 RLVR (10k)** | **+ 2026 RLVR (35k)** |
+|---|---:|---:|---:|---:|---:|
+| Train `ce_ema` | `0.729` | **`0.381`** | **`0.340`** | `0.239` | `0.232` |
+| `chat_memory_ood` (char / exact) | `80.5% / 0.0%` | **`98.9% / 85.0%`** | `98.8% / 83.3%` | **`98.9% / 85.0%`** | `98.8% / 84.2%` |
+| `chat_logic_ood` (char / exact) | `82.8% / 2.9%` | `95.9% / 51.2%` | `96.9% / 65.9%` | **`96.8% / 69.4%`** | `96.8% / 65.3%` |
+| `chat_string_ood` (char / exact) | `75.4% / 0.8%` | `95.9% / 56.7%` | `96.2% / 60.0%` | `96.6% / 60.8%` | **`96.5% / 64.2%`** *(peak `65.0%`)* |
+| `chat_know_ood` (char / exact) | `55.4% / 0.0%` | `65.1% / 0.8%` | **`68.6% / 0.0%`** | `67.5% / 0.0%` | `67.1% / 0.0%` |
+| `chat_math_ood` (char / exact) | `86.4% / 0.5%` | `90.7% / 1.5%` | `90.8% / 2.0%` | **`90.7% / 2.0%`** | `90.6% / 1.5%` *(peak `2.5%`)* |
+| `chat_social_ood` (char) | `77.0%` | `77.1%` | `77.2%` | **`78.2%`** *(peak `78.8%`)* | `77.6%` |
+
+#### Unseen OOD Sub-Task Exact-Match Breakdown
+
+| Sub-Task (strictly unseen OOD) | Vanilla Llama @ 50k | DynActReLOOM @ 50k | @ 150k Base | **+ 2026 RLVR (10k)** | **+ 2026 RLVR (35k)** |
+|---|---:|---:|---:|---:|---:|
+| `memory_single_fact` (`n=90`) | `0.0%` | `83.3%` | `84.4%` | **`86.7%`** | `85.6%` |
+| `memory_multi_fact` (`n=30`) | `0.0%` | **`90.0%`** | `80.0%` | `80.0%` | `80.0%` |
+| `logic_even_odd` (`n=50`) | `8.0%` | `66.0%` | `98.0%` | **`100.0%`** | **`100.0%`** |
+| `logic_compare` (`n=50`) | `2.0%` | `38.0%` | `62.0%` | **`64.0%`** | `60.0%` |
+| `logic_transitive_3` (`n=70`) | `0.0%` | `50.0%` | `45.7%` | **`51.4%`** | `44.3%` |
+| `string_first` (`n=20`) | `5.0%` | `65.0%` | `60.0%` | `60.0%` | **`70.0%`** |
+| `string_second` (`n=20`) | `0.0%` | `65.0%` | `65.0%` | **`70.0%`** | **`70.0%`** |
+| `string_vowels` (`n=20`) | `0.0%` | **`70.0%`** | **`70.0%`** | `65.0%` | **`70.0%`** |
+| `string_last` (`n=20`) | `0.0%` | `60.0%` | **`70.0%`** | `65.0%` | `65.0%` |
+| `string_length` (`n=20`) | `0.0%` | `45.0%` | `45.0%` | **`55.0%`** | **`55.0%`** |
+| `string_reverse` (`n=20`) | `0.0%` | `35.0%` | `50.0%` | `50.0%` | **`55.0%`** |
+
+At equal 50,000 training steps and fewer parameters, DynActReLOOM cuts training cross-entropy nearly in **half** (`0.729 → 0.381`) and turns near-zero baseline performance (`0.0%` memory, `0.8%` string, `2.9%` logic) into strong OOD generalization (`85.0%` memory, `56.7%` string, `51.2%` logic).
+
+### 5.2 Architectural Evolution & Key Scientific Findings
+
+| Experiment (50k Steps, 386k Dataset) | Params | `ce_ema` | Memory Exact | Logic Exact | String Exact | Key Takeaway |
+|---|---:|---:|---:|---:|---:|---|
+| 1-Block `DH=8` (`H=4`, single shared attn) | `23,378` | `0.760` | `0.0%` | `15.3%` | `0.0%` | Capacity-starved for 2-layer induction |
+| 1-Block `DH=8` @ 200k steps | `23,378` | `0.647` | `0.0%` | `26.5%` | `0.0%` | More steps alone cannot unlock copying |
+| 2-Block Alternating `DH=16` (`H=2`) | `23,110` | `0.489` | `61.7%` | `44.1%` | `36.7%` | **Unlock #1:** True 2-layer induction heads |
+| + 3-Kernel + Per-Head `v_res` + **Null-Sink** | `23,292` | `0.731` | `0.0%` | `0.6%` | `1.7%` | **Negative Ablation:** Null-sink = lazy escape hatch! |
+| **+ 3-Kernel + Per-Head `v_res` (No Sink)** | **`23,280`** | **`0.381`** | **`85.0%`** | **`51.2%`** | **`56.7%`** | **Unlock #2:** `v_res[L5]=[0.95, 0.20]`, bounded `rho` |
+
+Two non-obvious discoveries emerged from our ablations:
+
+1. **The Two-Basin Bifurcation (`rho` & `v_res[L5]`):** Training the 2-block model from scratch for 200k steps (4× longer high-LR warmup) caused Softmax blend $\rho$ on Block 1 to ratchet to `0.85–0.93` (blurry dense attention) and `v_res_alpha[L5]` to collapse to `0.00`, trapping the model in a *no-copy* basin (`0.529` CE, `0.8%` memory). Bounding the Softmax bias ($\le 0.85$), adding shift-invariant Max-Centered SparseReLU, separating `v_res` per head, and using smooth low-LR continuation (`--lr-cap=0.10`) permanently stabilized the winning basin (`v_res[L5] = [0.96, 0.19]`, $\rho = 0.65$).
+2. **The Null-Sink Trap:** Adding a virtual zero-value attention sink (`Softmax-1`) caused Block 1 Head 0 (the induction head) to raise its sink logit to `-0.81`, dumping attention mass into the zero vector instead of learning hard induction (`ce: 0.489 → 0.731`). Removing the sink while keeping the 3rd kernel and per-head `v_res` immediately dropped 50k loss to **`0.381`**.
+
+---
+
+## 6. 2026 SOTA RLVR Post-Training
+
+We compare **Naive GRPO** against a **2026 SOTA RLVR** stack implemented in [train.py](train.py) (`run_chatbot_posttrain`), starting from the exact same 150k checkpoint (`checkpoint_chat_3kern_150k.npz`) with zero OOD leakage:
+
+1. **Dr. GRPO:** Unbiased group-centered advantage $A_i = r_i - \bar{r}$ (eliminating `/ std(r)` noise amplification on low-variance groups).
+2. **DAPO (Dynamic Sampling + Clip-Higher):** Samples 6 candidate training prompts per step and selects the top 4 highest-spread frontier groups (`86%–93%` active gradient signal), with asymmetric scaling (`1.25×` positive winners vs `0.30×` damped negatives) to prevent entropy collapse.
+3. **2026 Multi-Criteria Deterministic Verifiable Rubric:** `0.50` exact match + `0.30` extracted entity / compare-operand / right-aligned digit-place verifier + `0.15` anti-repetition & EOS structure + `0.05` length calibration.
+4. **Token-Diff Negative Masking (TI-DPO / DHPO insight):** On negative-advantage rollouts ($A_i < 0$), masks out any token that already matches the group's winning rollout—ensuring negative updates *only* penalize wrong decision tokens rather than corrupting shared grammar or factual weights.
+
+| Method (+10k Steps from 150k Base) | `logic_compare` | `logic_even_odd` | `logic_transitive_3` | `chat_logic_ood` | `chat_memory_ood` | `chat_string_ood` | `chat_know_ood` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 150k Pretrain Base | `62.0%` | `98.0%` | `45.7%` | `65.9%` | `83.3%` | `60.0%` | `68.6%` |
+| Naive GRPO (+10k) | `50.0%` *(-12.0%)* | `98.0%` | `47.1%` | `62.9%` | `83.3%` | `60.8%` | `66.5%` |
+| **2026 SOTA RLVR (+10k)** | **`64.0%` (+2.0%)** | **`100.0%`** | **`51.4%`** | **`69.4%`** | **`85.0%`** | `60.8%` | `67.5%` |
+| **2026 SOTA RLVR (+35k)** | `60.0%` | **`100.0%`** | `44.3%` | `65.3%` | `84.2%` | **`64.2%`** | `67.1%` |
+
+Token-Diff Negative Masking + DAPO Clip-Higher completely eliminated Naive GRPO's `-12.0%` `logic_compare` regression (turning it into `+2.0%`) and established a clean elicitation Pareto frontier.
+
+---
+
+## 7. Qualitative Evaluation, Limitations & Future Work
+
+### Live Unseen Autoregressive Generations (`checkpoint_chat_rlvr2026.npz`, 93 KB)
+
+- `U: Call me Sora. | A: Got it, Sora! | U: Who am I?` → **`You are Sora.`**
+- `U: My favorite language is Rust. | A: Rust is awesome! | U: What is my favorite language?` → **`Your favorite language is Rust.`**
+- `U: Which number is smaller, 530 or 127?` → **`127 is smaller than 530.`**
+- `U: How many letters are in nebula?` → **`nebula has 6 letters.`**
+- `U: Reverse the word pixel.` → `pimel reversed is lexip.` *(exact reversal `pixel → lexip`)*
+- `U: Hello! How are you today?` → **`I am a tiny 23k-parameter neural assistant built to chat and reason.`**
+
+### Honest Limitations
+
+1. **World-Fact Storage Ceiling (`chat_know_ood = 68.6%` char):** The model reliably produces the correct factual frame (`The capital of France is ...`), confirming intent recognition and syntax, but `23.3k` total weights cannot store 420 multi-word real-world facts without collisions.
+2. **Multi-Digit Carry Arithmetic (`chat_math_ood = 90.8%` char / `2.0%` exact):** Generating multi-digit sums left-to-right without an explicit scratchpad requires deep right-to-left carry lookahead beyond 6 recurrent loops at $D=32$.
+3. **Phrasing Brittleness in Freeform Chat:** Outside trained prompt styles, the model can still derail into garbled pseudo-English.
+
+### Future Work
+
+1. **Subword BPE ($V = 512$) + $D = 64$ Scaling (`~100k` params at Constant Wall-Clock Speed):** Shrinking sequence length $T$ by ~3× cuts $O(T^2)$ attention cost by ~9×, enabling a 4× wider brain at the same `~15 ms/step` CPU speed.
+2. **Reviving Inactive SparseHarmonic Neurons:** `57–58%` of the 128 MoE neurons remain dead on average; auxiliary load-balancing on $\tau_m$ could unlock ~2× more effective factual capacity at zero parameter cost.
+3. **Latent or Explicit Scratchpad for Carry Arithmetic:** Right-to-left digit generation or scratchpad tokens for multi-digit arithmetic.
