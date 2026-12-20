@@ -169,7 +169,7 @@ At equal 50,000 training steps and fewer parameters, DynActReLOOM cuts training 
 
 | Experiment (50k Steps, 386k Dataset) | Params | `ce_ema` | Memory Exact | Logic Exact | String Exact | Key Takeaway |
 |---|---:|---:|---:|---:|---:|---|
-| 1-Block `DH=8` (`H=4`, single shared attn) | `23,378` | `0.760` | `0.0%` | `15.3%` | `0.0%` | Capacity-starved for 2-layer induction |
+| 1-Block `DH=8` (`H=4`, single shared attn) | `23,378` | `0.760` | `0.0%` | `0.0%` | `0.0%` | Capacity-starved for 2-layer induction |
 | 1-Block `DH=8` @ 200k steps | `23,378` | `0.647` | `0.0%` | `26.5%` | `0.0%` | More steps alone cannot unlock copying |
 | 2-Block Alternating `DH=16` (`H=2`) | `23,110` | `0.489` | `61.7%` | `44.1%` | `36.7%` | **Unlock #1:** True 2-layer induction heads |
 | + 3-Kernel + Per-Head `v_res` + **Null-Sink** [25] | `23,292` | `0.731` | `0.0%` | `0.6%` | `1.7%` | **Negative Ablation:** Null-sink = lazy escape hatch! |

@@ -108,7 +108,7 @@ In just **50,000 steps**, the 2-block `DH=16` model obliterated the old 1-block 
 - **`ce_ema = 0.489`** (`-0.271` vs old 50k `0.760`; `-0.158` vs old 200k `0.647`)
 - **`chat_memory_ood`: `0.0% → 61.7%` exact** (`single_fact 64.4%`, `multi_fact 53.3%`)
 - **`chat_string_ood`: `0.0% → 36.7%` exact** (`vowels 60%`, `length 55%`, `reverse 40%`, `first 40%`)
-- **`chat_logic_ood`: `15.3% → 44.1%` exact** (`even_odd 96.0%`, `compare 28.0%`, `transitive_3 18.6%`)
+- **`chat_logic_ood`: `0.0% → 44.1%` exact** (`even_odd 96.0%`, `compare 28.0%`, `transitive_3 18.6%`)
 
 ---
 
