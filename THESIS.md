@@ -236,7 +236,7 @@ At a strict **93 KB (`23,280`-parameter)** pure neural footprint, DynActReLOOM d
 7. A. Henry, P. R. Dachapally, S. Pawar, and Y. Chen. *Query-Key Normalization for Transformers*. Findings of EMNLP, 2020. arXiv:2010.04245.
 8. N. Shazeer. *GLU Variants Improve Transformer*. arXiv:2002.05202, 2020.
 9. E. Perez, F. Strub, H. de Vries, V. Dumoulin, and A. Courville. *FiLM: Visual Reasoning with a General Conditioning Layer*. AAAI, 2018. arXiv:1709.07871.
-10. Z. Zhou, T. Wu, Z. Jiang, F. Obeid, and Z. Lan. *Value Residual Learning (ResFormer)*. ACL 2025 / arXiv:2410.17897, 2024.
+10. Z. Zhou, T. Wu, Z. Jiang, F. Obeid, and Z. Lan. *Value Residual Learning (ResFormer)*. ACL, 2025 (arXiv:2410.17897).
 11. Z. Xie, Y. Wei, H. Cao, C. Zhao, C. Deng, J. Li, D. Dai, et al. (DeepSeek-AI). *mHC: Manifold-Constrained Hyper-Connections*. arXiv:2512.24880, 2025.
 12. N. Shazeer, A. Mirhoseini, K. Maziarz, A. Davis, Q. Le, G. Hinton, and J. Dean. *Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer*. ICLR, 2017. arXiv:1701.06538.
 13. F. Gloeckle, B. Y. Idrissi, B. Rozière, D. Lopez-Paz, and G. Synnaeve. *Better & Faster Large Language Models via Multi-token Prediction*. ICML 2024, arXiv:2404.19737; DeepSeek-AI, *DeepSeek-V3 Technical Report*, arXiv:2412.19437, 2024.
@@ -249,6 +249,6 @@ At a strict **93 KB (`23,280`-parameter)** pure neural footprint, DynActReLOOM d
 20. L. Chen, J. Li, K. Liang, et al. *Cautious Weight Decay*. arXiv:2510.12402, 2025 (building on K. Liang et al., *Cautious Optimizers: Improving Training with One Line of Code*, arXiv:2411.16085, 2024).
 21. Z. Shao, P. Wang, Q. Zhu, R. Xu, J. Song, X. Bi, H. Zhang, M. Zhang, Y. K. Li, Y. Wu, and D. Guo (DeepSeek-AI). *DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models* (GRPO). arXiv:2402.03300, 2024; N. Lambert et al. (AI2), *Tülu 3: Pushing Frontiers in Open Language Model Post-Training* (RLVR), arXiv:2411.15124, 2024.
 22. Z. Liu, C. Chen, W. Li, P. Qi, T. Pang, C. Du, W. S. Lee, and M. Lin. *Understanding R1-Zero-Like Training: A Critical Perspective (Dr. GRPO)*. arXiv:2503.20783, 2025.
-23. Q. Yu, Z. Zhang, R. Zhu, Y. Yuan, X. Zuo, Y. Yue, T. Fan, G. Liu, L. Liu, X. Liu, et al. *DAPO: An Open-Source LLM Reinforcement Learning System at Scale*. arXiv:2503.14476, 2025.
+23. Q. Yu, Z. Zhang, R. Zhu, Y. Yuan, X. Zuo, Y. Yue, W. Dai, T. Fan, G. Liu, L. Liu, X. Liu, et al. *DAPO: An Open-Source LLM Reinforcement Learning System at Scale*. arXiv:2503.14476, 2025.
 24. C. Zheng, S. Liu, M. Li, X.-H. Chen, B. Yu, C. Gao, K. Dang, Y. Liu, R. Men, A. Yang, J. Zhou, and J. Lin (Qwen Team). *Group Sequence Policy Optimization (GSPO)*. arXiv:2507.18071, 2025.
 25. E. Miller. *Attention Is Off By One (Softmax-1)*. Technical Note, 2023.

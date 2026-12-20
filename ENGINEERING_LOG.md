@@ -11,7 +11,7 @@
 
 ## Overview of the Journey
 
-This document records the **exact chronological evolution** of the project—including every dead end, negative ablation, subtle code bug, and breakthrough insight that took a pure neural, character-level `~23k`-parameter model from stalling at `0%` OOD copying (`ce = 0.760`) to achieving **`ce = 0.340`**, **`86.7%` OOD single-fact memory (`90%` multi-fact)**, **`100.0%` OOD parity**, **`69.4%` OOD logic**, and **`64.2%` (`65.0%` peak) OOD string manipulation**—beating a same-size Vanilla Llama Transformer (`ce = 0.729`, `0%` memory, `0.8%` string, `2.9%` logic) by nearly **2× lower loss**.
+This document records the **exact chronological evolution** of the project—including every dead end, negative ablation, subtle code bug, and breakthrough insight that took a pure neural, character-level `~23k`-parameter model from stalling at `0%` OOD copying (`ce = 0.760`) to achieving **`ce = 0.340`**, **`85.0%` OOD memory (`86.7%` single-fact, `80–90%` multi-fact)**, **`100.0%` OOD parity**, **`69.4%` OOD logic**, and **`64.2%` (`65.0%` peak) OOD string manipulation**—beating a same-size Vanilla Llama Transformer (`ce = 0.729`, `0%` memory, `0.8%` string, `2.9%` logic) by nearly **2× lower loss**.
 
 ---
 
@@ -170,7 +170,7 @@ Incorporating late-2025/2026 RLVR advances (zero extra params, `22.6 ms/step`):
 1. **Dr. GRPO:** Unbiased group-centered advantage $A_i = r_i - \bar{r}$ (removes `/ std(r)` noise amplification).
 2. **DAPO (Dynamic Sampling + Clip-Higher):** Rolls out `6` candidate prompts per step and keeps the top `4` highest-spread frontier groups (`86%–93%` active signal), scaling positive winners `1.25×` and damping negatives `0.30×`.
 3. **Multi-Criteria Deterministic Verifiable Rubric:** `0.50` exact match + `0.30` extracted entity / compare-operand / right-aligned digit-place verifier + `0.15` anti-repetition & EOS structure + `0.05` length calibration.
-4. **Token-Diff Negative Masking (TI-DPO / DHPO insight):** On $A_i < 0$ rollouts, masks out every token that matches the group's winning rollout—so negative credit *only* hits the exact wrong decision tokens.
+4. **Token-Diff Negative Masking (inspired by MoE-stable RLVR & token-level preference masking; see [THESIS.md](THESIS.md#references)):** On $A_i < 0$ rollouts, masks out every token that matches the group's winning rollout—so negative credit *only* hits the exact wrong decision tokens.
 
 **Result (`+10k` steps, `checkpoint_chat_rlvr2026.npz`, 3.8 min):**
 - Completely eliminated the `-12.0%` `logic_compare` collapse (turning it into **`+2.0%` = `64.0%`**!).
