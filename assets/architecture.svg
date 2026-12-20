@@ -135,52 +135,59 @@
   <line x1="578" y1="410" x2="578" y2="424" stroke="#475569" stroke-width="1.7" marker-end="url(#arrow)"/>
 
   <!-- ===== SUB-BLOCK B: SELF-ROUTED MICRO-MOE & DYNACT3 ===== -->
-  <rect x="272" y="428" width="612" height="194" rx="10" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.4"/>
+  <rect x="272" y="428" width="612" height="196" rx="10" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.4"/>
   <text x="286" y="446" font-size="11" font-weight="700" fill="#B45309" letter-spacing="0.5">FEED-FORWARD SUBLAYER  (Self-Routed Micro-MoE · E = 8, dₑₓₚ = 16, M = 128)</text>
 
-  <!-- FiLM RMSNorm 2 + MoE -->
+  <!-- FiLM RMSNorm 2 + W1 Up-Proj -->
   <g filter="url(#shadow)">
-    <rect x="288" y="456" width="212" height="48" rx="7" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1.2"/>
-    <text x="394" y="476" text-anchor="middle" font-size="12" font-weight="700" fill="#92400E">FiLM RMSNorm 2</text>
-    <text x="394" y="493" text-anchor="middle" font-size="10.5" fill="#78350F">Per-loop scale modulation</text>
+    <rect x="288" y="455" width="212" height="44" rx="7" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1.2"/>
+    <text x="394" y="474" text-anchor="middle" font-size="12" font-weight="700" fill="#92400E">FiLM RMSNorm 2</text>
+    <text x="394" y="490" text-anchor="middle" font-size="10.5" fill="#78350F">Per-loop scale modulation</text>
   </g>
-  <line x1="500" y1="480" x2="526" y2="480" stroke="#D97706" stroke-width="1.6" marker-end="url(#arrow-amber)"/>
+  <line x1="500" y1="477" x2="526" y2="477" stroke="#D97706" stroke-width="1.6" marker-end="url(#arrow-amber)"/>
 
   <g filter="url(#shadow)">
-    <rect x="530" y="456" width="338" height="48" rx="7" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.4"/>
-    <text x="699" y="476" text-anchor="middle" font-size="12" font-weight="700" fill="#92400E">Self-Routed 8-Expert MoE (W₁, W₂)</text>
-    <text x="699" y="493" text-anchor="middle" font-size="10.5" fill="#78350F">Loop l expert L2 energy → 8×8 matrix routes Loop l+1</text>
+    <rect x="530" y="455" width="338" height="44" rx="7" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.4"/>
+    <text x="699" y="474" text-anchor="middle" font-size="12" font-weight="700" fill="#92400E">MoE Up-Proj (W₁) · 8 Experts (M = 128)</text>
+    <text x="699" y="490" text-anchor="middle" font-size="10.5" fill="#78350F">Pre-activations z_pre ∈ ℝᵀˣ¹²⁸</text>
   </g>
 
-  <!-- Arrow down from MoE center (x=699) to DynAct3 -->
-  <line x1="699" y1="504" x2="699" y2="520" stroke="#D97706" stroke-width="1.6" marker-end="url(#arrow-amber)"/>
+  <!-- Arrow down from W1 center (x=699) to DynAct3 -->
+  <line x1="699" y1="499" x2="699" y2="511" stroke="#D97706" stroke-width="1.6" marker-end="url(#arrow-amber)"/>
 
   <!-- DynAct3 Box -->
   <g filter="url(#shadow)">
-    <rect x="288" y="524" width="580" height="86" rx="8" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.4"/>
-    <text x="578" y="544" text-anchor="middle" font-size="12.5" font-weight="700" fill="#92400E">DynAct3 — Per-Input &amp; Per-Loop 3-Primitive Adaptive Activation</text>
+    <rect x="288" y="514" width="580" height="68" rx="8" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.4"/>
+    <text x="578" y="531" text-anchor="middle" font-size="11.5" font-weight="700" fill="#92400E">DynAct3 — Per-Input &amp; Per-Loop 3-Primitive Adaptive Activation</text>
     <!-- 3 Activation Pills -->
-    <rect x="302" y="555" width="224" height="44" rx="6" fill="#FEF3C7" stroke="#FCD34D" stroke-width="1"/>
-    <text x="414" y="573" text-anchor="middle" font-size="11" font-weight="700" fill="#92400E">Adaptive SparseHarmonic</text>
-    <text x="414" y="589" text-anchor="middle" font-size="10" fill="#78350F">Per-neuron (τₘ, γₘ, ωₘ, κₘ)</text>
+    <rect x="300" y="539" width="226" height="36" rx="6" fill="#FEF3C7" stroke="#FCD34D" stroke-width="1"/>
+    <text x="413" y="554" text-anchor="middle" font-size="10.5" font-weight="700" fill="#92400E">Adaptive SparseHarmonic</text>
+    <text x="413" y="568" text-anchor="middle" font-size="9.5" fill="#78350F">Per-neuron (τₘ, γₘ, ωₘ, κₘ)</text>
 
-    <rect x="536" y="555" width="142" height="44" rx="6" fill="#FFEDD5" stroke="#FDBA74" stroke-width="1"/>
-    <text x="607" y="573" text-anchor="middle" font-size="11" font-weight="700" fill="#9A3412">SiLU</text>
-    <text x="607" y="589" text-anchor="middle" font-size="10" fill="#C2410C">Smooth gating</text>
+    <rect x="536" y="539" width="142" height="36" rx="6" fill="#FFEDD5" stroke="#FDBA74" stroke-width="1"/>
+    <text x="607" y="554" text-anchor="middle" font-size="10.5" font-weight="700" fill="#9A3412">SiLU</text>
+    <text x="607" y="568" text-anchor="middle" font-size="9.5" fill="#C2410C">Smooth gating</text>
 
-    <rect x="688" y="555" width="166" height="44" rx="6" fill="#FEE2E2" stroke="#FCA5A5" stroke-width="1"/>
-    <text x="771" y="573" text-anchor="middle" font-size="11" font-weight="700" fill="#991B1B">BiMul (SwiGLU)</text>
-    <text x="771" y="589" text-anchor="middle" font-size="10" fill="#B91C1C">Pairwise bilinear</text>
+    <rect x="688" y="539" width="168" height="36" rx="6" fill="#FEE2E2" stroke="#FCA5A5" stroke-width="1"/>
+    <text x="772" y="554" text-anchor="middle" font-size="10.5" font-weight="700" fill="#991B1B">BiMul (SwiGLU)</text>
+    <text x="772" y="568" text-anchor="middle" font-size="9.5" fill="#B91C1C">Pairwise bilinear</text>
+  </g>
+
+  <!-- Self-Route Mean-L1 Energy -> Sparse W2 Down-Proj -->
+  <line x1="578" y1="582" x2="578" y2="590" stroke="#D97706" stroke-width="1.5" marker-end="url(#arrow-amber)"/>
+  <g filter="url(#shadow)">
+    <rect x="288" y="592" width="580" height="26" rx="6" fill="#FEF3C7" stroke="#F59E0B" stroke-width="1.2"/>
+    <text x="578" y="609" text-anchor="middle" font-size="11" font-weight="700" fill="#92400E">Mean-L1 Expert Energy → 8×8 Self-Route Gates (Loop l+1) · Sparse Down-Proj (W₂)</text>
   </g>
 
   <!-- Arrow down to mHC Update -->
-  <line x1="578" y1="622" x2="578" y2="636" stroke="#0D9488" stroke-width="1.6" marker-end="url(#arrow-teal)"/>
+  <line x1="578" y1="624" x2="578" y2="637" stroke="#0D9488" stroke-width="1.6" marker-end="url(#arrow-teal)"/>
 
   <!-- ===== BOTTOM BAR: mHC STREAM UPDATE + HALT ===== -->
   <g filter="url(#shadow)">
     <rect x="290" y="640" width="576" height="42" rx="8" fill="#F0FDFA" stroke="#2DD4BF" stroke-width="1.5"/>
     <text x="578" y="659" text-anchor="middle" font-size="12.5" font-weight="700" fill="#134E4A">Birkhoff Doubly-Stochastic mHC 2×2 Stream Update (s₀, s₁)</text>
-    <text x="578" y="674" text-anchor="middle" font-size="10.5" fill="#0F766E">+ Adaptive Computation Time (ACT) Weighted Exit</text>
+    <text x="578" y="674" text-anchor="middle" font-size="10.5" fill="#0F766E">+ Cross-Loop Skip Mix (loop_mix) &amp; State-Delta Halting (ACT)</text>
   </g>
 
   <!-- ================= RIGHT COLUMN: OUTPUT HEADS ================= -->

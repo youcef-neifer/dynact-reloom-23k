@@ -69,7 +69,7 @@ Crucially, making $\nu_{l,h}$ **per-head** (with a small floor $\nu_{5,0} \ge -1
 ### 2.4 Manifold-Constrained Hyper-Connections (`mHC`), Self-Routed MoE & Adaptive Activations
 
 - **mHC ($n=2$) [11]:** Maintains two residual streams $(s_0, s_1)$ mixed via a Birkhoff doubly-stochastic $2\times 2$ matrix (`+30` params), preventing representation collapse across 6 recurrent loops, paired with per-loop FiLM RMSNorm conditioning [6, 9] and Adaptive Computation Time halting [3].
-- **Self-Routed Micro-MoE ($E = 8, d_{\text{exp}} = 16, M = 128$):** Adapting sparsely-gated Mixture-of-Experts [12] to a tiny recurrent budget, each expert's L2 activation energy routes the *next* loop's sparse expert gates via a compact $8 \times 8$ interaction matrix (`self_route_w`) without a separate router MLP.
+- **Self-Routed Micro-MoE ($E = 8, d_{\text{exp}} = 16, M = 128$):** Adapting sparsely-gated Mixture-of-Experts [12] to a tiny recurrent budget, each expert's mean L1 activation energy ($\frac{1}{d_{\text{exp}}}\sum |z_{\text{act}}|$) routes the *next* loop's sparse ReLU expert gates via a compact $8 \times 8$ interaction matrix (`self_route_w`) without a separate router MLP.
 - **3-Primitive Per-Input Activation (`DynAct3`):** Blends per-neuron **Adaptive SparseHarmonic** ($\text{ReLU}(z - \tau_m)(1 + \gamma_m \sin(\omega_m z) + \kappa_m \text{clip}(r, 4))$), **SiLU**, and pairwise **BiMul (SwiGLU)** [8] per token and per loop.
 - **Training-Only `MTP-2` [13]:** Two low-rank ($r = 8$) multi-token prediction heads (`+1,024` training-only params, zero inference cost) provide denser future-character supervision.
 
