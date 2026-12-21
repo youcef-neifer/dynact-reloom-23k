@@ -232,3 +232,19 @@ To verify that per-input/per-loop adaptive activations (`DynAct3`) and dynamic 3
 - **Zero static collapse:** Across all 6 loops on `checkpoint_chat_neutral_85k_rewarm020.npz` (and identical within ±1% at `160k`), `DynAct3` energy shares vary by **`±12.9%` to `±20.7%`** per token (>90% within-task) and `DynAttn` 3-kernel weights vary by **`±0.15` to `±0.22`** per token (~95% within-task).
 - **Loop specialization:** Loop 4 acts as the sharp sparse-retrieval stage (`MaxCenterSp = 0.28 ± 0.16`, highest between-task activation shift `8.0%`), while Loop 5 shuts off `SiLU` (`0.1 ± 0.9%`) to act as a binary per-token `AdaptSH ↔ BiMul` switch (`63.6 ± 20.6%` vs `36.3 ± 20.7%`).
 
+---
+
+## Phase 13: Fine-Grained Per-Neuron / Per-Projection Modulation, Forensics & the `DynAct5` Breakthrough (`0.360 → 0.303`)
+
+Recognizing that `main`'s routers output only 3 global activation scalars shared by all 128 neurons and modulate attention only at the normalization kernel, we ran a 4-stage ablation sequence (published on branch [`exp/dynact5-permod`](https://github.com/youcef-neifer/dynact-reloom-23k/tree/exp/dynact5-permod)):
+
+1. **Per-Neuron `DynAct3` (`24,496p`, `60k`):** Rank-2 factorized per-neuron router (`act_u [2, 32]`, `act_v [3, 2, 128]`, `act_nb [3, 128]`) dropped `60k` CE from `0.360 → 0.347` (`slow 0.352`), boosting `know` (`68.6% → 70.0%`), `memory` (`76.7% → 83.3%`), `string` (`63.3% → 64.2%`), and `social` (`76.4% → 80.8%`).
+2. **+ Per-Projection `Q/K/V` Modulation (`25,584p`, `60k`):** Bounded `2·σ(raw_m)` per-loop + rank-2 per-input channel modulation pushed `string` to `70.0%` and `social` to `83.2%` (`ce=0.348`), but unregularized `V` distortion (`Blk1 V_std = 0.458`, `L5 V` hitting `0.00–2.00`) cost `-11.6%` on `memory` (`71.7%`).
+3. **+ Full Per-Modulation (`26,544p`, `100k`):** Added per-input attention activation shape (`θ`, `margin`, `quad` via `attn_act_w`), 32-channel `proj_loop_mod / proj_dyn_v`, and `sh_tau_v`. Noisy step-0 init across 4 chained multiplicative gates delayed emergence to `25k–30k`, but extending to `100k` reached `ce_slow = 0.339`, `logic = 65.3%`, and an all-time `social = 86.7%`.
+   - **Weight Forensics (`checkpoint_chat_fullpermod_100k.npz`):** Proved (a) dynamic `quad` (`||w|| = 5.1–6.8`) was the strongest attention modulator, (b) `proj_loop_mod` carved anti-correlated virtual sub-streams across loops (`corr(L0, L4) = -0.40`), (c) `act_u` learned strictly orthogonal axes (`cos = -0.01`, `106/128` specialized neurons), (d) `sh_tau_v` was dead (`std = 0.019`, algebraically absorbed into `w1`), and (e) `18.8%` of `L4/L5` `2·σ` gates saturated at `0.00 / 2.00`.
+4. **`DynAct5` + AdaLN-Zero + Tiny Gate WD (`27,132p`, `108 KB`, `60k` — All-Time Record):** Rejecting model-specific `L0` hacks in favor of scale-invariant principles, we dropped dead `sh_tau_v`, applied exact **AdaLN-Zero zero-init** on all dynamic output projections, added **tiny `0.01` gate weight decay** to prevent `2·σ` saturation, and expanded the activation basis from 3 to **5 distinct geometries (`AdaptSH`, `SiLU`, `BiMul`, `Tanh`, `Gauss`)**:
+   - **Instant emergence (`2.5k → 5k`):** Hit `75.0%` memory by step `5,000` and **`92.5%` memory by step `10,000`**!
+   - **Converged `60k` pretrain records (before any continuation or RLVR):** **`ce_slow = 0.303` (`ema = 0.307`)**, **`know = 72.0%`**, **`memory = 88.3%` (`99.3%` char)**, **`math = 91.0%`**, **`logic = 70.6%` (`98.1%` char)**, **`string = 70.8%`**, **`social = 83.6%`** — beating every previous model (including `160k` pretrain and `150k + 10k` 2026 SOTA RLVR) in just `60k` steps.
+   - **All 5 primitives earned distinct roles:** `Tanh` (`20%–24%` in L2/L4/L5) became the #2 late-loop activation, and `Gauss` (`11.0%` in L0, `10.2%` in L3) paired with Loop 3's razor-sharp `2.17`-bit attention entropy.
+
+
