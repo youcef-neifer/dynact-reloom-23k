@@ -26,6 +26,7 @@ inline constexpr int D_EXP = 16;         // 8 experts x 16 = 128 neurons (offset
 inline constexpr int M = E * D_EXP;      // 128
 inline constexpr int L = 6;
 inline constexpr int P_ACT = 3;          // AdaptSH, SiLU, BiMul (pairwise SwiGLU)
+inline constexpr int ACT_R = 2;          // Per-neuron factorized DynAct3 router rank
 inline constexpr int MTP_R = 8;          // Multi-Token Prediction low-rank bottleneck dim
 inline constexpr int MAX_T = 128;
 inline constexpr float INV_SQRT_DH = 0.25f;              // 1 / sqrt(16)
@@ -69,9 +70,12 @@ struct Layout {
     static constexpr int sh_gamma         = sh_tau + M;
     static constexpr int sh_omega         = sh_gamma + M;
     static constexpr int sh_kappa         = sh_omega + M;
-    static constexpr int act_router       = sh_kappa + M;             // per-input 3-primitive router [3, D]
+    static constexpr int act_router       = sh_kappa + M;             // global per-input 3-primitive router [3, D]
     static constexpr int act_bias         = act_router + P_ACT * D;   // per-loop 3-primitive bias [L, 3]
-    static constexpr int loop_emb         = act_bias + L * P_ACT;
+    static constexpr int act_u            = act_bias + L * P_ACT;     // per-neuron router input proj [ACT_R, D]
+    static constexpr int act_v            = act_u + ACT_R * D;        // per-neuron router loading [P_ACT, ACT_R, M]
+    static constexpr int act_nb           = act_v + P_ACT * ACT_R * M;// per-neuron primitive bias [P_ACT, M]
+    static constexpr int loop_emb         = act_nb + P_ACT * M;
     static constexpr int self_route_w     = loop_emb + L * D;
     static constexpr int self_route_bias  = self_route_w + E * E;
     static constexpr int halt_delta_scale = self_route_bias + L * E;
@@ -693,8 +697,8 @@ struct LoopTape {
     alignas(32) float z_pre[MAX_T][M];
     alignas(32) float sig_z[MAX_T][M];
     alignas(32) float z_act[MAX_T][M];
-    alignas(32) float w_act[MAX_T][P_ACT];
-    alignas(32) float act_pre[MAX_T][P_ACT];
+    alignas(32) float act_g[MAX_T][P_ACT];
+    alignas(32) float act_c[MAX_T][ACT_R];
 
     alignas(32) float neuron_energy[MAX_T][E];
     alignas(32) float gates[MAX_T][E];
@@ -984,6 +988,9 @@ struct Engine {
 
         randu(Layout::act_router, P_ACT * D, 1.0f / std::sqrt(static_cast<float>(D)));
         fill(Layout::act_bias, L * P_ACT, 0.60f);
+        randn(Layout::act_u, ACT_R * D, 0.10f);
+        randn(Layout::act_v, P_ACT * ACT_R * M, 0.05f);
+        fill(Layout::act_nb, P_ACT * M, 0.0f);
         randn(Layout::loop_emb, L * D, 0.05f);
 
         randn(Layout::self_route_w, E * E, 0.08f);
@@ -1336,12 +1343,16 @@ struct Engine {
             const float* omg = P + Layout::sh_omega;
             const float* ar_w = P + Layout::act_router;
             const float* ar_b = P + Layout::act_bias + l * P_ACT;
+            const float* au_w = P + Layout::act_u;
+            const float* av_w = P + Layout::act_v;
+            const float* anb  = P + Layout::act_nb;
             const float* lemb = P + Layout::loop_emb + l * D;
             const float* sr_w = P + Layout::self_route_w;
             const float* sr_b = P + Layout::self_route_bias + l * E;
 
             const __m256 v_one  = _mm256_set1_ps(1.0f);
             const __m256 v_four = _mm256_set1_ps(4.0f);
+            const __m256 v_inv_sq3 = _mm256_set1_ps(INV_SQRT_3);
             const __m256 v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
 
             // For l < L-1, all experts are needed for neuron_energy -> run single fast 4-token SGEMM for all M=192 rows!
@@ -1356,12 +1367,16 @@ struct Engine {
                         _mm256_add_ps(_mm256_loadu_ps(tp.x_norm[t] + i), _mm256_loadu_ps(lemb + i)));
                 }
                 for (int p = 0; p < P_ACT; ++p) {
-                    float ap = dot32(ar_w + p * D, x_cond) + ar_b[p];
-                    tp.act_pre[t][p] = ap;
-                    tp.w_act[t][p] = (ap > 0.0f ? ap : 0.0f) * INV_SQRT_3;
+                    tp.act_g[t][p] = dot32(ar_w + p * D, x_cond) + ar_b[p];
                 }
-                float w0 = tp.w_act[t][0], w1a = tp.w_act[t][1], w2a = tp.w_act[t][2];
-                __m256 vw0 = _mm256_set1_ps(w0), vw1 = _mm256_set1_ps(w1a), vw2 = _mm256_set1_ps(w2a);
+                for (int r = 0; r < ACT_R; ++r) {
+                    tp.act_c[t][r] = dot32(au_w + r * D, x_cond);
+                }
+                __m256 vg0 = _mm256_set1_ps(tp.act_g[t][0]);
+                __m256 vg1 = _mm256_set1_ps(tp.act_g[t][1]);
+                __m256 vg2 = _mm256_set1_ps(tp.act_g[t][2]);
+                __m256 vc0 = _mm256_set1_ps(tp.act_c[t][0]);
+                __m256 vc1 = _mm256_set1_ps(tp.act_c[t][1]);
 
                 if (l > 0) {
                     const float* src_e = w.tape[l - 1].neuron_energy[t];
@@ -1396,6 +1411,19 @@ struct Engine {
                     __m256 vesum = v_zero;
                     for (int k = 0; k < D_EXP; k += 8) {
                         int m = base + k;
+                        __m256 va0 = _mm256_fmadd_ps(vc0, _mm256_loadu_ps(av_w + (0 * ACT_R + 0) * M + m),
+                                     _mm256_fmadd_ps(vc1, _mm256_loadu_ps(av_w + (0 * ACT_R + 1) * M + m),
+                                     _mm256_add_ps(vg0, _mm256_loadu_ps(anb + 0 * M + m))));
+                        __m256 va1 = _mm256_fmadd_ps(vc0, _mm256_loadu_ps(av_w + (1 * ACT_R + 0) * M + m),
+                                     _mm256_fmadd_ps(vc1, _mm256_loadu_ps(av_w + (1 * ACT_R + 1) * M + m),
+                                     _mm256_add_ps(vg1, _mm256_loadu_ps(anb + 1 * M + m))));
+                        __m256 va2 = _mm256_fmadd_ps(vc0, _mm256_loadu_ps(av_w + (2 * ACT_R + 0) * M + m),
+                                     _mm256_fmadd_ps(vc1, _mm256_loadu_ps(av_w + (2 * ACT_R + 1) * M + m),
+                                     _mm256_add_ps(vg2, _mm256_loadu_ps(anb + 2 * M + m))));
+                        __m256 vw0 = _mm256_mul_ps(_mm256_max_ps(v_zero, va0), v_inv_sq3);
+                        __m256 vw1 = _mm256_mul_ps(_mm256_max_ps(v_zero, va1), v_inv_sq3);
+                        __m256 vw2 = _mm256_mul_ps(_mm256_max_ps(v_zero, va2), v_inv_sq3);
+
                         __m256 vz = _mm256_loadu_ps(tp.z_pre[t] + m);
                         __m256 vr = _mm256_max_ps(v_zero, _mm256_sub_ps(vz, _mm256_loadu_ps(tau + m)));
                         __m256 vrc = _mm256_min_ps(vr, v_four);
@@ -1906,6 +1934,12 @@ struct Engine {
             const float* ar_w = P + Layout::act_router;
             float* g_ar_w = G + Layout::act_router;
             float* g_ar_b = G + Layout::act_bias + l * P_ACT;
+            const float* au_w = P + Layout::act_u;
+            const float* av_w = P + Layout::act_v;
+            const float* anb  = P + Layout::act_nb;
+            float* g_au_w = G + Layout::act_u;
+            float* g_av_w = G + Layout::act_v;
+            float* g_anb  = G + Layout::act_nb;
             const float* lemb = P + Layout::loop_emb + l * D;
             float* g_lemb = G + Layout::loop_emb + l * D;
 
@@ -1915,6 +1949,7 @@ struct Engine {
             const __m256 v_zero = _mm256_setzero_ps();
             const __m256 v_one  = _mm256_set1_ps(1.0f);
             const __m256 v_four = _mm256_set1_ps(4.0f);
+            const __m256 v_inv_sq3 = _mm256_set1_ps(INV_SQRT_3);
             const __m256 vms    = _mm256_set1_ps(RES_SCALE * INV_SQRT_E);
 
             // Prepare scaled d_moe_out and d_h_mid for all T tokens, then batch gw2 with 26x fewer cache writes!
@@ -1927,7 +1962,8 @@ struct Engine {
             }
             moe_gw2_bwd_sparse(gw2, &tp.z_gated[0][0], tp.gates, w.d_moe_out, T);
 
-            alignas(32) float dw_act_all[MAX_T][P_ACT];
+            alignas(32) float d_act_g[MAX_T][P_ACT];
+            alignas(32) float d_act_c[MAX_T][ACT_R];
             for (int t = 0; t < T; ++t) {
                 __m256 dm0 = _mm256_loadu_ps(w.d_moe_out[t]);
                 __m256 dm1 = _mm256_loadu_ps(w.d_moe_out[t] + 8);
@@ -1987,11 +2023,15 @@ struct Engine {
                     }
                 }
 
-                // 8-wide AVX2 3-Primitive DynAct (AdaptSH + SiLU + BiMul) backward (zero tape bloat!)
+                // 8-wide AVX2 3-Primitive Per-Neuron DynAct (AdaptSH + SiLU + BiMul) backward
                 const float* tau = P + Layout::sh_tau;
-                float w0 = tp.w_act[t][0], w1a = tp.w_act[t][1], w2a = tp.w_act[t][2];
-                __m256 vw0 = _mm256_set1_ps(w0), vw1 = _mm256_set1_ps(w1a), vw2 = _mm256_set1_ps(w2a);
-                __m256 vdw0 = v_zero, vdw1 = v_zero, vdw2 = v_zero;
+                __m256 vg0 = _mm256_set1_ps(tp.act_g[t][0]);
+                __m256 vg1 = _mm256_set1_ps(tp.act_g[t][1]);
+                __m256 vg2 = _mm256_set1_ps(tp.act_g[t][2]);
+                __m256 vc0 = _mm256_set1_ps(tp.act_c[t][0]);
+                __m256 vc1 = _mm256_set1_ps(tp.act_c[t][1]);
+                __m256 vdg0 = v_zero, vdg1 = v_zero, vdg2 = v_zero;
+                __m256 vdc0 = v_zero, vdc1 = v_zero;
                 float* dz_t = w.dz_buf[t];
 
                 for (int e = 0; e < E; ++e) {
@@ -2002,19 +2042,48 @@ struct Engine {
                     }
                     for (int k = 0; k < D_EXP; k += 8) {
                         int m = base + k;
+                        __m256 vav00 = _mm256_loadu_ps(av_w + (0 * ACT_R + 0) * M + m);
+                        __m256 vav01 = _mm256_loadu_ps(av_w + (0 * ACT_R + 1) * M + m);
+                        __m256 vav10 = _mm256_loadu_ps(av_w + (1 * ACT_R + 0) * M + m);
+                        __m256 vav11 = _mm256_loadu_ps(av_w + (1 * ACT_R + 1) * M + m);
+                        __m256 vav20 = _mm256_loadu_ps(av_w + (2 * ACT_R + 0) * M + m);
+                        __m256 vav21 = _mm256_loadu_ps(av_w + (2 * ACT_R + 1) * M + m);
+
+                        __m256 va0 = _mm256_fmadd_ps(vc0, vav00, _mm256_fmadd_ps(vc1, vav01, _mm256_add_ps(vg0, _mm256_loadu_ps(anb + 0 * M + m))));
+                        __m256 va1 = _mm256_fmadd_ps(vc0, vav10, _mm256_fmadd_ps(vc1, vav11, _mm256_add_ps(vg1, _mm256_loadu_ps(anb + 1 * M + m))));
+                        __m256 va2 = _mm256_fmadd_ps(vc0, vav20, _mm256_fmadd_ps(vc1, vav21, _mm256_add_ps(vg2, _mm256_loadu_ps(anb + 2 * M + m))));
+
+                        __m256 ma0 = _mm256_cmp_ps(va0, v_zero, _CMP_GT_OQ);
+                        __m256 ma1 = _mm256_cmp_ps(va1, v_zero, _CMP_GT_OQ);
+                        __m256 ma2 = _mm256_cmp_ps(va2, v_zero, _CMP_GT_OQ);
+                        __m256 vw0 = _mm256_mul_ps(_mm256_and_ps(va0, ma0), v_inv_sq3);
+                        __m256 vw1 = _mm256_mul_ps(_mm256_and_ps(va1, ma1), v_inv_sq3);
+                        __m256 vw2 = _mm256_mul_ps(_mm256_and_ps(va2, ma2), v_inv_sq3);
+
                         __m256 vdza = _mm256_loadu_ps(w.d_z_act[t] + m);
                         __m256 vz   = _mm256_loadu_ps(tp.z_pre[t] + m);
                         __m256 vsig = _mm256_loadu_ps(tp.sig_z[t] + m);
                         __m256 vp1  = _mm256_mul_ps(vz, vsig);
                         __m256 vp1_sw = _mm256_permute_ps(vp1, 0xB1);
                         __m256 vp2  = _mm256_mul_ps(vz, vp1_sw);
-                        vdw1 = _mm256_fmadd_ps(vdza, vp1, vdw1);
-                        vdw2 = _mm256_fmadd_ps(vdza, vp2, vdw2);
+
+                        __m256 vdap1 = _mm256_and_ps(_mm256_mul_ps(_mm256_mul_ps(vdza, vp1), v_inv_sq3), ma1);
+                        __m256 vdap2 = _mm256_and_ps(_mm256_mul_ps(_mm256_mul_ps(vdza, vp2), v_inv_sq3), ma2);
+                        vdg1 = _mm256_add_ps(vdg1, vdap1);
+                        vdg2 = _mm256_add_ps(vdg2, vdap2);
+                        vdc0 = _mm256_fmadd_ps(vdap1, vav10, _mm256_fmadd_ps(vdap2, vav20, vdc0));
+                        vdc1 = _mm256_fmadd_ps(vdap1, vav11, _mm256_fmadd_ps(vdap2, vav21, vdc1));
+                        _mm256_storeu_ps(g_anb + 1 * M + m, _mm256_add_ps(_mm256_loadu_ps(g_anb + 1 * M + m), vdap1));
+                        _mm256_storeu_ps(g_anb + 2 * M + m, _mm256_add_ps(_mm256_loadu_ps(g_anb + 2 * M + m), vdap2));
+                        _mm256_storeu_ps(g_av_w + (1 * ACT_R + 0) * M + m, _mm256_fmadd_ps(vdap1, vc0, _mm256_loadu_ps(g_av_w + (1 * ACT_R + 0) * M + m)));
+                        _mm256_storeu_ps(g_av_w + (1 * ACT_R + 1) * M + m, _mm256_fmadd_ps(vdap1, vc1, _mm256_loadu_ps(g_av_w + (1 * ACT_R + 1) * M + m)));
+                        _mm256_storeu_ps(g_av_w + (2 * ACT_R + 0) * M + m, _mm256_fmadd_ps(vdap2, vc0, _mm256_loadu_ps(g_av_w + (2 * ACT_R + 0) * M + m)));
+                        _mm256_storeu_ps(g_av_w + (2 * ACT_R + 1) * M + m, _mm256_fmadd_ps(vdap2, vc1, _mm256_loadu_ps(g_av_w + (2 * ACT_R + 1) * M + m)));
 
                         __m256 dsilu = _mm256_mul_ps(vsig, _mm256_fmadd_ps(vz, _mm256_sub_ps(v_one, vsig), v_one));
                         __m256 vdz = _mm256_mul_ps(_mm256_mul_ps(vdza, vw1), dsilu);
 
-                        if (w2a > 0.0f) {
+                        if (_mm256_movemask_ps(ma2) != 0) {
                             __m256 vdp2 = _mm256_mul_ps(vdza, vw2);
                             __m256 vdp2_sw = _mm256_permute_ps(vdp2, 0xB1);
                             __m256 vz_sw   = _mm256_permute_ps(vz, 0xB1);
@@ -2022,7 +2091,7 @@ struct Engine {
                             vdz = _mm256_fmadd_ps(_mm256_mul_ps(vdp2_sw, vz_sw), dsilu, vdz);
                         }
 
-                        if (w0 > 0.0f) {
+                        if (_mm256_movemask_ps(ma0) != 0) {
                             __m256 vr = _mm256_max_ps(v_zero, _mm256_sub_ps(vz, _mm256_loadu_ps(tau + m)));
                             __m256 mask_r = _mm256_cmp_ps(vr, v_zero, _CMP_GT_OQ);
                             __m256 vdp0_all = _mm256_mul_ps(vdza, vw0);
@@ -2042,7 +2111,13 @@ struct Engine {
                                 __m256 m_lt4 = _mm256_cmp_ps(vr, v_four, _CMP_LT_OQ);
                                 __m256 vgin = _mm256_fmadd_ps(vgam, vsn, _mm256_fmadd_ps(vkap, vrc, v_one));
                                 __m256 vp0 = _mm256_mul_ps(vr, vgin);
-                                vdw0 = _mm256_fmadd_ps(vdza, vp0, vdw0);
+                                __m256 vdap0 = _mm256_and_ps(_mm256_mul_ps(_mm256_mul_ps(vdza, vp0), v_inv_sq3), ma0);
+                                vdg0 = _mm256_add_ps(vdg0, vdap0);
+                                vdc0 = _mm256_fmadd_ps(vdap0, vav00, vdc0);
+                                vdc1 = _mm256_fmadd_ps(vdap0, vav01, vdc1);
+                                _mm256_storeu_ps(g_anb + 0 * M + m, _mm256_add_ps(_mm256_loadu_ps(g_anb + 0 * M + m), vdap0));
+                                _mm256_storeu_ps(g_av_w + (0 * ACT_R + 0) * M + m, _mm256_fmadd_ps(vdap0, vc0, _mm256_loadu_ps(g_av_w + (0 * ACT_R + 0) * M + m)));
+                                _mm256_storeu_ps(g_av_w + (0 * ACT_R + 1) * M + m, _mm256_fmadd_ps(vdap0, vc1, _mm256_loadu_ps(g_av_w + (0 * ACT_R + 1) * M + m)));
 
                                 __m256 vextra = _mm256_and_ps(_mm256_mul_ps(vr, vkap), m_lt4);
                                 __m256 vdr = _mm256_mul_ps(vdp0, _mm256_add_ps(vgin, vextra));
@@ -2058,9 +2133,11 @@ struct Engine {
                         _mm256_storeu_ps(dz_t + m, vdz);
                     }
                 }
-                dw_act_all[t][0] = hsum256(vdw0);
-                dw_act_all[t][1] = hsum256(vdw1);
-                dw_act_all[t][2] = hsum256(vdw2);
+                d_act_g[t][0] = hsum256(vdg0);
+                d_act_g[t][1] = hsum256(vdg1);
+                d_act_g[t][2] = hsum256(vdg2);
+                d_act_c[t][0] = hsum256(vdc0);
+                d_act_c[t][1] = hsum256(vdc1);
             }
 
             // Batched Up-proj backward: 2-token SGEMM for d_x_norm + 2-row outer SGEMM for gw1 (26x fewer cache writes!)
@@ -2068,19 +2145,26 @@ struct Engine {
             gemm_tn_d32_acc(gw1, &w.dz_buf[0][0], M, &tp.x_norm[0][0], D, T, M);
 
             for (int t = 0; t < T; ++t) {
-                // DynAct 3-primitive router backward
+                // DynAct 3-primitive global + per-neuron router backward
                 alignas(32) float x_cond[D];
                 for (int i = 0; i < D; i += 8) {
                     _mm256_storeu_ps(x_cond + i,
                         _mm256_add_ps(_mm256_loadu_ps(tp.x_norm[t] + i), _mm256_loadu_ps(lemb + i)));
                 }
                 for (int p = 0; p < P_ACT; ++p) {
-                    if (tp.act_pre[t][p] <= 0.0f) continue;
-                    float dap = dw_act_all[t][p] * INV_SQRT_3;
-                    g_ar_b[p] += dap;
-                    axpy32(g_ar_w + p * D, x_cond, dap);
-                    axpy32(w.d_x_norm[t], ar_w + p * D, dap);
-                    axpy32(g_lemb, ar_w + p * D, dap);
+                    float dg = d_act_g[t][p];
+                    if (dg == 0.0f) continue;
+                    g_ar_b[p] += dg;
+                    axpy32(g_ar_w + p * D, x_cond, dg);
+                    axpy32(w.d_x_norm[t], ar_w + p * D, dg);
+                    axpy32(g_lemb, ar_w + p * D, dg);
+                }
+                for (int r = 0; r < ACT_R; ++r) {
+                    float dc = d_act_c[t][r];
+                    if (dc == 0.0f) continue;
+                    axpy32(g_au_w + r * D, x_cond, dc);
+                    axpy32(w.d_x_norm[t], au_w + r * D, dc);
+                    axpy32(g_lemb, au_w + r * D, dc);
                 }
 
                 // Per-loop FiLM RMSNorm2 backward into d_h_mid
@@ -2806,15 +2890,24 @@ struct Engine {
                             l_k += static_cast<float>(k_cnt);
                             if (k_cnt == 0) l_z += 1.0f;
 
-                            // 3-Primitive Activation energy share (AdaptSH, SiLU, BiMul)
+                            // 3-Primitive Per-Neuron Activation energy share (AdaptSH, SiLU, BiMul)
                             float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f;
                             int dead = 0;
-                            float w0 = tp.w_act[t][0], w1a = tp.w_act[t][1], w2a = tp.w_act[t][2];
+                            float ag0 = tp.act_g[t][0], ag1 = tp.act_g[t][1], ag2 = tp.act_g[t][2];
+                            float ac0 = tp.act_c[t][0], ac1 = tp.act_c[t][1];
+                            const float* p_av  = P_eval + Layout::act_v;
+                            const float* p_anb = P_eval + Layout::act_nb;
                             const float* p_tau = P_eval + Layout::sh_tau;
                             const float* p_gam = P_eval + Layout::sh_gamma;
                             const float* p_omg = P_eval + Layout::sh_omega;
                             const float* p_kap = P_eval + Layout::sh_kappa;
                             for (int m = 0; m < M; ++m) {
+                                float a0 = ag0 + ac0 * p_av[(0 * ACT_R + 0) * M + m] + ac1 * p_av[(0 * ACT_R + 1) * M + m] + p_anb[0 * M + m];
+                                float a1 = ag1 + ac0 * p_av[(1 * ACT_R + 0) * M + m] + ac1 * p_av[(1 * ACT_R + 1) * M + m] + p_anb[1 * M + m];
+                                float a2 = ag2 + ac0 * p_av[(2 * ACT_R + 0) * M + m] + ac1 * p_av[(2 * ACT_R + 1) * M + m] + p_anb[2 * M + m];
+                                float w0  = (a0 > 0.0f ? a0 : 0.0f) * INV_SQRT_3;
+                                float w1a = (a1 > 0.0f ? a1 : 0.0f) * INV_SQRT_3;
+                                float w2a = (a2 > 0.0f ? a2 : 0.0f) * INV_SQRT_3;
                                 float zp = tp.z_pre[t][m];
                                 float r = zp - p_tau[m];
                                 if (r <= 0.0f) { r = 0.0f; dead++; }
@@ -3159,20 +3252,23 @@ struct Engine {
             float n2_inv;
             rmsnorm_fwd32(h_mid, P + Layout::norm2 + l * D, x_norm, n2_inv);
 
-            // Self-Routing Micro-MoE + 3-Primitive DynAct
+            // Self-Routing Micro-MoE + 3-Primitive Per-Neuron DynAct
             const float* ar_b = P + Layout::act_bias + l * P_ACT;
+            const float* au_w = P + Layout::act_u;
+            const float* av_w = P + Layout::act_v;
+            const float* anb  = P + Layout::act_nb;
             const float* lemb = P + Layout::loop_emb + l * D;
             const float* sr_b = P + Layout::self_route_bias + l * E;
             alignas(32) float x_cond[D];
             for (int i = 0; i < D; i += 8) {
                 _mm256_storeu_ps(x_cond + i, _mm256_add_ps(_mm256_loadu_ps(x_norm + i), _mm256_loadu_ps(lemb + i)));
             }
-            float wa[P_ACT];
-            for (int p = 0; p < P_ACT; ++p) {
-                float ap = dot32(ar_w + p * D, x_cond) + ar_b[p];
-                wa[p] = (ap > 0.0f ? ap : 0.0f) * INV_SQRT_3;
-            }
-            __m256 vw0 = _mm256_set1_ps(wa[0]), vw1 = _mm256_set1_ps(wa[1]), vw2 = _mm256_set1_ps(wa[2]);
+            __m256 vag0 = _mm256_set1_ps(dot32(ar_w + 0 * D, x_cond) + ar_b[0]);
+            __m256 vag1 = _mm256_set1_ps(dot32(ar_w + 1 * D, x_cond) + ar_b[1]);
+            __m256 vag2 = _mm256_set1_ps(dot32(ar_w + 2 * D, x_cond) + ar_b[2]);
+            __m256 vc0 = _mm256_set1_ps(dot32(au_w + 0 * D, x_cond));
+            __m256 vc1 = _mm256_set1_ps(dot32(au_w + 1 * D, x_cond));
+            const __m256 v_inv_sq3 = _mm256_set1_ps(INV_SQRT_3);
 
             float gates[E];
             if (l > 0) {
@@ -3199,6 +3295,19 @@ struct Engine {
                 __m256 vesum = v_zero;
                 for (int k = 0; k < D_EXP; k += 8) {
                     int m = base + k;
+                    __m256 va0 = _mm256_fmadd_ps(vc0, _mm256_loadu_ps(av_w + (0 * ACT_R + 0) * M + m),
+                                 _mm256_fmadd_ps(vc1, _mm256_loadu_ps(av_w + (0 * ACT_R + 1) * M + m),
+                                 _mm256_add_ps(vag0, _mm256_loadu_ps(anb + 0 * M + m))));
+                    __m256 va1 = _mm256_fmadd_ps(vc0, _mm256_loadu_ps(av_w + (1 * ACT_R + 0) * M + m),
+                                 _mm256_fmadd_ps(vc1, _mm256_loadu_ps(av_w + (1 * ACT_R + 1) * M + m),
+                                 _mm256_add_ps(vag1, _mm256_loadu_ps(anb + 1 * M + m))));
+                    __m256 va2 = _mm256_fmadd_ps(vc0, _mm256_loadu_ps(av_w + (2 * ACT_R + 0) * M + m),
+                                 _mm256_fmadd_ps(vc1, _mm256_loadu_ps(av_w + (2 * ACT_R + 1) * M + m),
+                                 _mm256_add_ps(vag2, _mm256_loadu_ps(anb + 2 * M + m))));
+                    __m256 vw0 = _mm256_mul_ps(_mm256_max_ps(v_zero, va0), v_inv_sq3);
+                    __m256 vw1 = _mm256_mul_ps(_mm256_max_ps(v_zero, va1), v_inv_sq3);
+                    __m256 vw2 = _mm256_mul_ps(_mm256_max_ps(v_zero, va2), v_inv_sq3);
+
                     __m256 vz = _mm256_loadu_ps(zp + k);
                     __m256 vr = _mm256_max_ps(v_zero, _mm256_sub_ps(vz, _mm256_loadu_ps(tau + m)));
                     __m256 vrc = _mm256_min_ps(vr, v_four);
