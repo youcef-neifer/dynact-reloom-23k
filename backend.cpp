@@ -27,6 +27,7 @@ inline constexpr int M = E * D_EXP;      // 128
 inline constexpr int L = 6;
 inline constexpr int P_ACT = 3;          // AdaptSH, SiLU, BiMul (pairwise SwiGLU)
 inline constexpr int ACT_R = 2;          // Per-neuron factorized DynAct3 router rank
+inline constexpr int QKV_R = 2;          // Per-projection factorized Q/K/V modulation rank
 inline constexpr int MTP_R = 8;          // Multi-Token Prediction low-rank bottleneck dim
 inline constexpr int MAX_T = 128;
 inline constexpr float INV_SQRT_DH = 0.25f;              // 1 / sqrt(16)
@@ -48,7 +49,10 @@ struct Layout {
     static constexpr int conv_w2          = conv_w1 + 3 * D;
     static constexpr int conv_gate        = conv_w2 + 3 * D;
     static constexpr int conv_loop_bias   = conv_gate + D;
-    static constexpr int q_norm           = conv_loop_bias + L;       // [N_ATTN, DH]
+    static constexpr int qkv_loop_mod     = conv_loop_bias + L;       // per-loop Q/K/V channel modulation [L, 3*D]
+    static constexpr int qkv_dyn_u        = qkv_loop_mod + L * 3 * D; // per-input Q/K/V mod input proj [N_ATTN, QKV_R, D]
+    static constexpr int qkv_dyn_v        = qkv_dyn_u + N_ATTN * QKV_R * D; // per-input Q/K/V mod loadings [N_ATTN, QKV_R, 3*D]
+    static constexpr int q_norm           = qkv_dyn_v + N_ATTN * QKV_R * 3 * D; // [N_ATTN, DH]
     static constexpr int k_norm           = q_norm + N_ATTN * DH;     // [N_ATTN, DH]
     static constexpr int dot_loop_b       = k_norm + N_ATTN * DH;     // per-loop dot scale bias [L, H]
     static constexpr int dot_w            = dot_loop_b + L * H;       // per-block per-input dot scale proj [N_ATTN, H, D]
@@ -670,6 +674,7 @@ struct LoopTape {
     alignas(32) float qkv_raw[MAX_T][3 * D];
     alignas(32) float qkv_c[MAX_T][3 * D];
     float c_gate[MAX_T];
+    alignas(32) float qkv_mc[MAX_T][QKV_R];
 
     alignas(32) float q_raw[H][MAX_T][DH];
     alignas(32) float k_raw[H][MAX_T][DH];
@@ -954,6 +959,9 @@ struct Engine {
         fill(Layout::conv_w2, 3 * D, 0.8f);
         randu(Layout::conv_gate, D, 1.0f / std::sqrt(static_cast<float>(D)));
         fill(Layout::conv_loop_bias, L, 0.0f);      // neutral 50/50 conv gate across all loops
+        fill(Layout::qkv_loop_mod, L * 3 * D, 0.0f);// neutral 2*sigmoid(0) = 1.0 identity Q/K/V modulation
+        randn(Layout::qkv_dyn_u, N_ATTN * QKV_R * D, 0.10f);
+        randn(Layout::qkv_dyn_v, N_ATTN * QKV_R * 3 * D, 0.02f);
 
         fill(Layout::q_norm, N_ATTN * DH, 1.0f);
         fill(Layout::k_norm, N_ATTN * DH, 1.0f);
@@ -1090,6 +1098,10 @@ struct Engine {
             const float* cw2 = P + Layout::conv_w2;
             const float* cg_w = P + Layout::conv_gate;
             float cg_b = P[Layout::conv_loop_bias + l];
+            const float* qm_lb = P + Layout::qkv_loop_mod + l * (3 * D);
+            const float* qm_u  = P + Layout::qkv_dyn_u + blk * (QKV_R * D);
+            const float* qm_v  = P + Layout::qkv_dyn_v + blk * (QKV_R * 3 * D);
+            const __m256 v_two = _mm256_set1_ps(2.0f);
 
             // 4-token register-blocked SGEMM for QKV projection!
             gemm_nt_d32(&tp.n1_out[0][0], D, w_qkv, &tp.qkv_raw[0][0], 3 * D, T, 3 * D);
@@ -1100,6 +1112,12 @@ struct Engine {
                 float om_cg = 1.0f - cg;
                 __m256 vcg = _mm256_set1_ps(cg);
                 __m256 vom = _mm256_set1_ps(om_cg);
+                float mc0 = dot32(qm_u + 0 * D, tp.n1_out[t]);
+                float mc1 = dot32(qm_u + 1 * D, tp.n1_out[t]);
+                tp.qkv_mc[t][0] = mc0;
+                tp.qkv_mc[t][1] = mc1;
+                __m256 vmc0 = _mm256_set1_ps(mc0);
+                __m256 vmc1 = _mm256_set1_ps(mc1);
                 alignas(32) float qkv_v[3 * D];
                 for (int r = 0; r < 3 * D; r += 8) {
                     __m256 raw0 = _mm256_loadu_ps(tp.qkv_raw[t] + r);
@@ -1107,7 +1125,12 @@ struct Engine {
                     if (t >= 1) cv = _mm256_fmadd_ps(_mm256_loadu_ps(tp.qkv_raw[t - 1] + r), _mm256_loadu_ps(cw1 + r), cv);
                     if (t >= 2) cv = _mm256_fmadd_ps(_mm256_loadu_ps(tp.qkv_raw[t - 2] + r), _mm256_loadu_ps(cw0 + r), cv);
                     _mm256_storeu_ps(tp.qkv_c[t] + r, cv);
-                    _mm256_storeu_ps(qkv_v + r, _mm256_fmadd_ps(vcg, cv, _mm256_mul_ps(vom, raw0)));
+                    __m256 vpre = _mm256_fmadd_ps(vcg, cv, _mm256_mul_ps(vom, raw0));
+                    __m256 vrm  = _mm256_fmadd_ps(vmc0, _mm256_loadu_ps(qm_v + 0 * (3 * D) + r),
+                                  _mm256_fmadd_ps(vmc1, _mm256_loadu_ps(qm_v + 1 * (3 * D) + r),
+                                  _mm256_loadu_ps(qm_lb + r)));
+                    __m256 vmod = _mm256_mul_ps(v_two, fast_sigmoid8(vrm));
+                    _mm256_storeu_ps(qkv_v + r, _mm256_mul_ps(vpre, vmod));
                 }
                 for (int h = 0; h < H; ++h) {
                     std::memcpy(tp.q_raw[h][t], qkv_v + h * DH, sizeof(float) * DH);
@@ -2476,17 +2499,45 @@ struct Engine {
             const float* cg_w = P + Layout::conv_gate;
             float* g_cg_w = G + Layout::conv_gate;
             float& g_cg_b = G[Layout::conv_loop_bias + l];
+            const float* qm_lb = P + Layout::qkv_loop_mod + l * (3 * D);
+            const float* qm_u  = P + Layout::qkv_dyn_u + blk * (QKV_R * D);
+            const float* qm_v  = P + Layout::qkv_dyn_v + blk * (QKV_R * 3 * D);
+            float* g_qm_lb = G + Layout::qkv_loop_mod + l * (3 * D);
+            float* g_qm_u  = G + Layout::qkv_dyn_u + blk * (QKV_R * D);
+            float* g_qm_v  = G + Layout::qkv_dyn_v + blk * (QKV_R * 3 * D);
+            const __m256 v_two = _mm256_set1_ps(2.0f);
 
             for (int t = 0; t < T; ++t) std::memset(w.d_qkv_raw[t], 0, sizeof(float) * 3 * D);
             for (int t = 0; t < T; ++t) {
                 float cg = tp.c_gate[t];
                 float om_cg = 1.0f - cg;
                 __m256 vcg = _mm256_set1_ps(cg), vom = _mm256_set1_ps(om_cg);
+                __m256 vmc0 = _mm256_set1_ps(tp.qkv_mc[t][0]);
+                __m256 vmc1 = _mm256_set1_ps(tp.qkv_mc[t][1]);
                 __m256 vdcg = v_zero;
+                __m256 vdmc0 = v_zero, vdmc1 = v_zero;
                 for (int r = 0; r < 3 * D; r += 8) {
-                    __m256 vdq = _mm256_loadu_ps(w.d_qkv[t] + r);
+                    __m256 vdq_out = _mm256_loadu_ps(w.d_qkv[t] + r);
                     __m256 vraw0 = _mm256_loadu_ps(tp.qkv_raw[t] + r);
-                    vdcg = _mm256_fmadd_ps(vdq, _mm256_sub_ps(_mm256_loadu_ps(tp.qkv_c[t] + r), vraw0), vdcg);
+                    __m256 vqcv  = _mm256_loadu_ps(tp.qkv_c[t] + r);
+                    __m256 vpre  = _mm256_fmadd_ps(vcg, vqcv, _mm256_mul_ps(vom, vraw0));
+
+                    __m256 vqv0 = _mm256_loadu_ps(qm_v + 0 * (3 * D) + r);
+                    __m256 vqv1 = _mm256_loadu_ps(qm_v + 1 * (3 * D) + r);
+                    __m256 vrm  = _mm256_fmadd_ps(vmc0, vqv0, _mm256_fmadd_ps(vmc1, vqv1, _mm256_loadu_ps(qm_lb + r)));
+                    __m256 vsig = fast_sigmoid8(vrm);
+                    __m256 vmod = _mm256_mul_ps(v_two, vsig);
+                    __m256 vdq  = _mm256_mul_ps(vdq_out, vmod);
+
+                    __m256 vdm  = _mm256_mul_ps(vdq_out, vpre);
+                    __m256 vdrm = _mm256_mul_ps(vdm, _mm256_mul_ps(vmod, _mm256_sub_ps(v_one, vsig)));
+                    _mm256_storeu_ps(g_qm_lb + r, _mm256_add_ps(_mm256_loadu_ps(g_qm_lb + r), vdrm));
+                    _mm256_storeu_ps(g_qm_v + 0 * (3 * D) + r, _mm256_fmadd_ps(vdrm, vmc0, _mm256_loadu_ps(g_qm_v + 0 * (3 * D) + r)));
+                    _mm256_storeu_ps(g_qm_v + 1 * (3 * D) + r, _mm256_fmadd_ps(vdrm, vmc1, _mm256_loadu_ps(g_qm_v + 1 * (3 * D) + r)));
+                    vdmc0 = _mm256_fmadd_ps(vdrm, vqv0, vdmc0);
+                    vdmc1 = _mm256_fmadd_ps(vdrm, vqv1, vdmc1);
+
+                    vdcg = _mm256_fmadd_ps(vdq, _mm256_sub_ps(vqcv, vraw0), vdcg);
                     __m256 vdc = _mm256_mul_ps(vdq, vcg);
                     _mm256_storeu_ps(gcw2 + r, _mm256_fmadd_ps(vdc, vraw0, _mm256_loadu_ps(gcw2 + r)));
                     _mm256_storeu_ps(w.d_qkv_raw[t] + r,
@@ -2505,6 +2556,12 @@ struct Engine {
                 g_cg_b += d_cg_l;
                 axpy32(g_cg_w, tp.n1_out[t], d_cg_l);
                 axpy32(d_n1_out[t], cg_w, d_cg_l);
+                float dmc0 = hsum256(vdmc0);
+                float dmc1 = hsum256(vdmc1);
+                axpy32(g_qm_u + 0 * D, tp.n1_out[t], dmc0);
+                axpy32(d_n1_out[t], qm_u + 0 * D, dmc0);
+                axpy32(g_qm_u + 1 * D, tp.n1_out[t], dmc1);
+                axpy32(d_n1_out[t], qm_u + 1 * D, dmc1);
             }
 
             // Batched QKV backward: 2-token SGEMM for d_n1_out + 2-row outer SGEMM for gw_qkv!
@@ -3109,6 +3166,12 @@ struct Engine {
 
             float cg = fast_sigmoid(dot32(cg_w, n1_out) + P[Layout::conv_loop_bias + l]);
             __m256 vcg = _mm256_set1_ps(cg), vom_cg = _mm256_set1_ps(1.0f - cg);
+            const float* qm_lb = P + Layout::qkv_loop_mod + l * (3 * D);
+            const float* qm_u  = P + Layout::qkv_dyn_u + blk * (QKV_R * D);
+            const float* qm_v  = P + Layout::qkv_dyn_v + blk * (QKV_R * 3 * D);
+            __m256 vmc0 = _mm256_set1_ps(dot32(qm_u + 0 * D, n1_out));
+            __m256 vmc1 = _mm256_set1_ps(dot32(qm_u + 1 * D, n1_out));
+            const __m256 v_two = _mm256_set1_ps(2.0f);
             alignas(32) float qkv_v[3 * D];
             const float* prev1 = kv.qkv_prev[l][(t - 1) & 1];
             const float* prev2 = kv.qkv_prev[l][t & 1];
@@ -3117,7 +3180,12 @@ struct Engine {
                 __m256 cv = _mm256_mul_ps(raw0, _mm256_loadu_ps(cw2 + r));
                 if (t >= 1) cv = _mm256_fmadd_ps(_mm256_loadu_ps(prev1 + r), _mm256_loadu_ps(cw1 + r), cv);
                 if (t >= 2) cv = _mm256_fmadd_ps(_mm256_loadu_ps(prev2 + r), _mm256_loadu_ps(cw0 + r), cv);
-                _mm256_storeu_ps(qkv_v + r, _mm256_fmadd_ps(vcg, cv, _mm256_mul_ps(vom_cg, raw0)));
+                __m256 vpre = _mm256_fmadd_ps(vcg, cv, _mm256_mul_ps(vom_cg, raw0));
+                __m256 vrm  = _mm256_fmadd_ps(vmc0, _mm256_loadu_ps(qm_v + 0 * (3 * D) + r),
+                              _mm256_fmadd_ps(vmc1, _mm256_loadu_ps(qm_v + 1 * (3 * D) + r),
+                              _mm256_loadu_ps(qm_lb + r)));
+                __m256 vmod = _mm256_mul_ps(v_two, fast_sigmoid8(vrm));
+                _mm256_storeu_ps(qkv_v + r, _mm256_mul_ps(vpre, vmod));
             }
             std::memcpy(kv.qkv_prev[l][t & 1], qr_t, sizeof(float) * (3 * D));
 
