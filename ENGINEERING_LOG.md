@@ -195,3 +195,15 @@ To anchor the entire research effort against a standard modern baseline, we wrot
 - **DynActReLOOM (`23,280`p @ 150k + 2026 RLVR):** **`ce_ema = 0.340` (`0.239` RLVR)** | **`memory = 85.0%`** | **`string = 60.8%–64.2%`** | **`logic = 69.4%`** (`100%` even/odd) | **`know = 67.5%–68.6%`**
 
 At a fixed 93 KB footprint, trading `~2.9×` recurrent compute (`14.8 ms` vs `5.1 ms`) combined with our 2-block `DH=16` 3-kernel attention, per-head ResFormer `V0` skips, mHC, self-routed SparseHarmonic MoE, OrthoGrok, and 2026 RLVR transformed a `0%–3%` failure regime into a genuine algorithmic micro-assistant.
+
+---
+
+## Phase 11: Post-Publication Reproducibility Audit — The `60k` Failure & Neutral `0.0` Init Breakthrough
+
+After publishing the initial release, we stress-tested from-scratch reproducibility by running `--total=60000` (just 20% longer than `50k`, exact same `seed=42`):
+- **Surprise Failure (`ce_ema = 0.720`, `memory = 0.0%`, `logic = 0.0%`, `string = 0.8%`):** Stretching `--total` from `50k → 60k` (plus tiny `1e-7` OpenMP `schedule(dynamic, 1)` reduction non-determinism) tipped the run into the no-copy basin (`v_res[L5] = [0.29, 0.02]`).
+- **Negative Ablation (`ready_gate + ent_coef=0.008 + DeepSup(1,3,4)` @ 15k):** Adding confidence-gated sparsity delay, aggressive attention entropy pressure, and Loop 1/3 deep supervision slowed training to `17.27 ms/step` and over-crushed Loop 5 Softmax to `0.03`, still missing the phase transition (`ce_ema = 0.958`).
+- **Weight Forensics on the Golden Goose (`checkpoint_chat_3kern_50k.npz`):** Inspecting the actual learned weights showed *why* the winning run worked: Loop 5 H0 had built a **trigram-matched `V⁽⁰⁾` copy head** (`conv_loop_bias[L5] = 0.971`, `v_res_alpha[L5, H0] = 0.947`, `SM = 0.93`). Our own hand-coded negative initializations (`v_res_logit = -1.0` = `27%`, `conv_loop_bias[1..5] = -0.3` = `42%`) had been actively biasing every run *into* the no-copy basin!
+- **The Zero-Cheat Fix (`backend.cpp`):** Setting both `conv_loop_bias` and `v_res_logit` to **neutral `0.0` (`50/50`)** and switching OpenMP batch reduction to deterministic **`schedule(static, 1)`** immediately unlocked the `--total=60000` run:
+  - Phase transition fired **2× earlier** (`step 5k–7.5k`, `ce = 0.627` and `memory = 71.7%` by step `15k`!).
+  - Finished at **`ce_ema = 0.360`** with zero instability (`logic = 64.1%` vs `51.2%` old 50k, `string = 63.3%` vs `56.7%` old 50k, `know = 68.6%` matching the 150k base, `memory = 76.7%` / `80.8%` @ 40k, `v_res[L5] = [0.98, 0.27]`, `conv_loop_bias[L4..L5] = [0.963, 0.960]`, `tau` mean `+0.002`).

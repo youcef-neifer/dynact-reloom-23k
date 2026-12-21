@@ -944,8 +944,7 @@ struct Engine {
         fill(Layout::conv_w1, 3 * D, 0.2f);
         fill(Layout::conv_w2, 3 * D, 0.8f);
         randu(Layout::conv_gate, D, 1.0f / std::sqrt(static_cast<float>(D)));
-        params[Layout::conv_loop_bias + 0] = 0.5f;
-        for (int l = 1; l < L; ++l) params[Layout::conv_loop_bias + l] = -0.3f;
+        fill(Layout::conv_loop_bias, L, 0.0f);      // neutral 50/50 conv gate across all loops
 
         fill(Layout::q_norm, N_ATTN * DH, 1.0f);
         fill(Layout::k_norm, N_ATTN * DH, 1.0f);
@@ -966,7 +965,7 @@ struct Engine {
         fill(Layout::sparse_quad, L * H, 0.0f);
         randu(Layout::val_gate_w, N_ATTN * H * D, 1.0f / std::sqrt(static_cast<float>(D)));
         fill(Layout::val_gate_b, N_ATTN * H, 1.0f);
-        fill(Layout::v_res_logit, L * H, -1.0f);    // per-head ResFormer value residual (~0.27 blend of V0)
+        fill(Layout::v_res_logit, L * H, 0.0f);     // neutral 50/50 ResFormer value residual across all loops & heads
 
         randu(Layout::w1, E * D_EXP * D, 1.0f / std::sqrt(static_cast<float>(D)));
         randu(Layout::w2, E * D_EXP * D, 1.0f / std::sqrt(static_cast<float>(D_EXP)));
@@ -2685,7 +2684,7 @@ struct Engine {
             float* G = t_grads[tid].data();
             std::memset(G, 0, sizeof(float) * N_PARAMS);
 
-            #pragma omp for schedule(dynamic, 1)
+            #pragma omp for schedule(static, 1)
             for (int idx = 0; idx < B; ++idx) {
                 int b = (idx < n_ord) ? order[idx] : idx;
                 const int32_t* x_row = bx + b * T;
