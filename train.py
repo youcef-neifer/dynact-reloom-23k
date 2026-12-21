@@ -27,8 +27,8 @@ def evaluate_all(engine: LoomEngine, eval_splits):
 def deep_inspect(engine: LoomEngine, eval_splits):
     print("\n================ DEEP TELEMETRY (C++26) ================", flush=True)
     n_t = len(eval_splits)
-    loop_e_t = np.zeros((n_t, 6, 3), dtype=np.float64)
-    loop_es_t = np.zeros((n_t, 6, 3), dtype=np.float64)
+    loop_e_t = np.zeros((n_t, 6, 5), dtype=np.float64)
+    loop_es_t = np.zeros((n_t, 6, 5), dtype=np.float64)
     loop_kw_t = np.zeros((n_t, 6, 3), dtype=np.float64)
     loop_kws_t = np.zeros((n_t, 6, 3), dtype=np.float64)
     loop_ent_t = np.zeros((n_t, 6), dtype=np.float64)
@@ -41,7 +41,7 @@ def deep_inspect(engine: LoomEngine, eval_splits):
         for l in range(6):
             loop_ent_t[ti, l] = res.loop_ent[l]
             loop_ents_t[ti, l] = res.loop_ent_std[l]
-            for p in range(3):
+            for p in range(5):
                 loop_e_t[ti, l, p] = res.loop_energy[l][p]
                 loop_es_t[ti, l, p] = res.loop_energy_std[l][p]
             for k in range(3):
@@ -53,7 +53,7 @@ def deep_inspect(engine: LoomEngine, eval_splits):
         print(
             f"  {tname:15s} | k_t={res.k_mean:.2f}(0%:{res.zero_exp_pct:4.1f}) | L_t={res.depth_mean:.2f}/6 "
             f"| ent={res.attn_ent:.2f}b(0%:{res.attn_zero_pct:4.1f} rho:{res.attn_rho:.2f}) | vG={res.val_gate_pct:4.1f}% "
-            f"| SHdead={res.sh_dead_pct:4.1f}% | [SH:{res.task_energy[0]:4.1f}% SiLU:{res.task_energy[1]:4.1f}% Mul:{res.task_energy[2]:4.1f}%]",
+            f"| SHdead={res.sh_dead_pct:4.1f}% | [SH:{res.task_energy[0]:4.1f}% SiLU:{res.task_energy[1]:4.1f}% Mul:{res.task_energy[2]:4.1f}% Th:{res.task_energy[3]:4.1f}% Gs:{res.task_energy[4]:4.1f}%]",
             flush=True,
         )
 
@@ -65,12 +65,14 @@ def deep_inspect(engine: LoomEngine, eval_splits):
     loop_ent = loop_ent_t.mean(axis=0)
     loop_ent_std = np.sqrt((loop_ents_t ** 2).mean(axis=0) + loop_ent_t.var(axis=0))
 
-    print("\n  --- Per-Loop Activation Share (% mean±std) & Dynamic 3-Kernel Attn (mean±std) [Loop 0 -> Loop 5] ---", flush=True)
+    print("\n  --- Per-Loop DynAct5 Share (% mean±std) & Dynamic 3-Kernel Attn (mean±std) [Loop 0 -> Loop 5] ---", flush=True)
     for l in range(6):
         print(
-            f"    Loop {l}: SH:{loop_e[l,0]:4.1f}±{loop_e_std[l,0]:4.1f}% "
-            f"SiLU:{loop_e[l,1]:4.1f}±{loop_e_std[l,1]:4.1f}% "
-            f"Mul:{loop_e[l,2]:4.1f}±{loop_e_std[l,2]:4.1f}% | "
+            f"    L{l}: SH:{loop_e[l,0]:4.1f}±{loop_e_std[l,0]:4.1f} "
+            f"SiLU:{loop_e[l,1]:4.1f}±{loop_e_std[l,1]:4.1f} "
+            f"Mul:{loop_e[l,2]:4.1f}±{loop_e_std[l,2]:4.1f} "
+            f"Th:{loop_e[l,3]:4.1f}±{loop_e_std[l,3]:4.1f} "
+            f"Gs:{loop_e[l,4]:4.1f}±{loop_e_std[l,4]:4.1f}% | "
             f"SM:{loop_kw[l,0]:.2f}±{loop_kw_std[l,0]:.2f} "
             f"Sp:{loop_kw[l,1]:.2f}±{loop_kw_std[l,1]:.2f} "
             f"MC:{loop_kw[l,2]:.2f}±{loop_kw_std[l,2]:.2f} | "
