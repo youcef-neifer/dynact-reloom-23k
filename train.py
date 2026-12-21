@@ -26,17 +26,27 @@ def evaluate_all(engine: LoomEngine, eval_splits):
 
 def deep_inspect(engine: LoomEngine, eval_splits):
     print("\n================ DEEP TELEMETRY (C++26) ================", flush=True)
-    loop_e = np.zeros((6, 3), dtype=np.float64)
-    loop_r = np.zeros(6, dtype=np.float64)
+    n_t = len(eval_splits)
+    loop_e_t = np.zeros((n_t, 6, 3), dtype=np.float64)
+    loop_es_t = np.zeros((n_t, 6, 3), dtype=np.float64)
+    loop_kw_t = np.zeros((n_t, 6, 3), dtype=np.float64)
+    loop_kws_t = np.zeros((n_t, 6, 3), dtype=np.float64)
+    loop_ent_t = np.zeros((n_t, 6), dtype=np.float64)
+    loop_ents_t = np.zeros((n_t, 6), dtype=np.float64)
     exp_u = np.zeros(8, dtype=np.float64)
 
-    for tname, (x, y, m, _) in eval_splits.items():
+    for ti, (tname, (x, y, m, _)) in enumerate(eval_splits.items()):
         # Subsample up to 200 for fast diagnostic readout
         res = engine.eval_batch(x[:200], y[:200], m[:200], collect_diag=True)
         for l in range(6):
-            loop_r[l] += res.loop_rho[l]
+            loop_ent_t[ti, l] = res.loop_ent[l]
+            loop_ents_t[ti, l] = res.loop_ent_std[l]
             for p in range(3):
-                loop_e[l, p] += res.loop_energy[l][p]
+                loop_e_t[ti, l, p] = res.loop_energy[l][p]
+                loop_es_t[ti, l, p] = res.loop_energy_std[l][p]
+            for k in range(3):
+                loop_kw_t[ti, l, k] = res.loop_kw[l][k]
+                loop_kws_t[ti, l, k] = res.loop_kw_std[l][k]
         for e in range(8):
             exp_u[e] += res.exp_usage[e]
 
@@ -47,12 +57,24 @@ def deep_inspect(engine: LoomEngine, eval_splits):
             flush=True,
         )
 
-    loop_e /= len(eval_splits)
-    loop_r /= len(eval_splits)
-    print("\n  --- Per-Loop Activation Energy Share (%) & Dynamic Attn rho [Loop 0 -> Loop 5] ---", flush=True)
+    # Pooled mean & total across-token std (law of total variance: mean(var_t) + var(mean_t))
+    loop_e = loop_e_t.mean(axis=0)
+    loop_e_std = np.sqrt((loop_es_t ** 2).mean(axis=0) + loop_e_t.var(axis=0))
+    loop_kw = loop_kw_t.mean(axis=0)
+    loop_kw_std = np.sqrt((loop_kws_t ** 2).mean(axis=0) + loop_kw_t.var(axis=0))
+    loop_ent = loop_ent_t.mean(axis=0)
+    loop_ent_std = np.sqrt((loop_ents_t ** 2).mean(axis=0) + loop_ent_t.var(axis=0))
+
+    print("\n  --- Per-Loop Activation Share (% mean±std) & Dynamic 3-Kernel Attn (mean±std) [Loop 0 -> Loop 5] ---", flush=True)
     for l in range(6):
         print(
-            f"    Loop {l}: AdaptSH:{loop_e[l,0]:5.1f}% SiLU:{loop_e[l,1]:5.1f}% BiMul:{loop_e[l,2]:5.1f}% | dyn_rho={loop_r[l]:.2f}",
+            f"    Loop {l}: SH:{loop_e[l,0]:4.1f}±{loop_e_std[l,0]:4.1f}% "
+            f"SiLU:{loop_e[l,1]:4.1f}±{loop_e_std[l,1]:4.1f}% "
+            f"Mul:{loop_e[l,2]:4.1f}±{loop_e_std[l,2]:4.1f}% | "
+            f"SM:{loop_kw[l,0]:.2f}±{loop_kw_std[l,0]:.2f} "
+            f"Sp:{loop_kw[l,1]:.2f}±{loop_kw_std[l,1]:.2f} "
+            f"MC:{loop_kw[l,2]:.2f}±{loop_kw_std[l,2]:.2f} | "
+            f"ent:{loop_ent[l]:.2f}±{loop_ent_std[l]:.2f}b",
             flush=True,
         )
 
@@ -109,6 +131,10 @@ def main():
     n_facts = 1000
     lr_cap = 1.05
     lr_min = 0.04
+    cont_start_arg = -1
+    seed = 42
+    warmup_arg = -1
+    auto_peak = 0.0
     curriculum = (not chatbot_mode) and ("--no-curriculum" not in sys.argv)
     for arg in sys.argv[1:]:
         if arg.startswith("--steps="):
@@ -123,13 +149,21 @@ def main():
             lr_cap = float(arg.split("=")[1])
         elif arg.startswith("--lr-min="):
             lr_min = float(arg.split("=")[1])
+        elif arg.startswith("--cont-start="):
+            cont_start_arg = int(arg.split("=")[1])
+        elif arg.startswith("--seed="):
+            seed = int(arg.split("=")[1])
+        elif arg.startswith("--warmup="):
+            warmup_arg = int(arg.split("=")[1])
+        elif arg.startswith("--auto-peak="):
+            auto_peak = float(arg.split("=")[1])
 
     ckpt_path = "checkpoint_chat.npz" if chatbot_mode else "checkpoint.npz"
     if chatbot_mode:
         data = build_chatbot_dataset(seed=42)
     else:
         data = build_dataset(seed=42, n_facts=n_facts)
-    engine = LoomEngine(seed=42, threads=4)
+    engine = LoomEngine(seed=seed, threads=4)
 
     if chatbot_mode:
         print(
@@ -172,7 +206,7 @@ def main():
     by = np.zeros((batch_size, T_max), dtype=np.int32)
     bm = np.zeros((batch_size, T_max), dtype=np.uint8)
 
-    rng = np.random.default_rng(42 + start_step)
+    rng = np.random.default_rng(seed + start_step)
     lr_muon_max, lr_adam_max = 0.0045, 0.0020
     wd_circuit = 0.05
 
@@ -199,13 +233,46 @@ def main():
     easy_idx = np.arange(active_facts)
     m_rate = 0.0
 
-    w_end = max(1, int(0.05 * total_steps))
+    w_end = warmup_arg if warmup_arg > 0 else max(1, int(0.05 * total_steps))
     taper_end = int(0.65 * total_steps)
+    smooth_cont = resume and (lr_cap < 1.0)
+    cont_start = cont_start_arg if cont_start_arg >= 0 else start_step
+    cont_span = max(1, total_steps - cont_start)
+    cont_rw_end = cont_start + max(1, int(0.10 * cont_span))
     prev_ce_slow = ce_slow
 
+    # Auto-Peak state (triggers once automatically when LR is low and ce_slow variation flattens)
+    peak_active = False
+    peak_used = False
+    peak_start = 0
+    peak_rw_end = 0
+    peak_lr0 = 0.05
+    flat_streak = 0
+    prev_var_ce = ce_slow
+
     for step in range(start_step + 1, end_step + 1):
-        # Smooth Tapered-WSD envelope: warmup 0..5% -> gentle taper 1.00->0.70 (5..65%) -> cosine 0.70->0.05 (65..100%)
-        if step <= w_end:
+        if peak_active:
+            if step <= peak_rw_end:
+                rw_prog = (step - peak_start) / max(1, peak_rw_end - peak_start)
+                base_lr = peak_lr0 + (auto_peak - peak_lr0) * 0.5 * (1.0 - math.cos(math.pi * rw_prog))
+                lr_s = base_lr
+            else:
+                d_prog = (step - peak_rw_end) / max(1, total_steps - peak_rw_end)
+                base_lr = lr_min + (auto_peak - lr_min) * 0.5 * (1.0 + math.cos(math.pi * d_prog))
+                lr_s = max(lr_min, base_lr)
+        elif smooth_cont:
+            # Smooth continuous-pretraining schedule: gentle half-cosine re-warmup (0.04 -> lr_cap)
+            # over first 10% of continuation, then slow cosine decay (lr_cap -> lr_min) over remaining 90%
+            if step <= cont_rw_end:
+                rw_prog = (step - cont_start) / max(1, cont_rw_end - cont_start)
+                lr_start = max(lr_min, 0.04)
+                base_lr = lr_start + (lr_cap - lr_start) * 0.5 * (1.0 - math.cos(math.pi * rw_prog))
+                lr_s = base_lr
+            else:
+                d_prog = (step - cont_rw_end) / max(1, total_steps - cont_rw_end)
+                base_lr = lr_min + (lr_cap - lr_min) * 0.5 * (1.0 + math.cos(math.pi * d_prog))
+                lr_s = max(lr_min, base_lr * min(1.0, adapt_mult))
+        elif step <= w_end:
             base_lr = 0.05 + 0.95 * (step / w_end)
             lr_s = base_lr
         else:
@@ -216,6 +283,27 @@ def main():
                 c_prog = (step - taper_end) / max(1, total_steps - taper_end)
                 base_lr = lr_min + (0.70 - lr_min) * 0.5 * (1.0 + math.cos(math.pi * c_prog))
             lr_s = max(lr_min, min(lr_cap, base_lr * adapt_mult))
+
+        # Automatic loss-variation detector for --auto-peak (no hardcoded step!)
+        if auto_peak > 0.0 and (not peak_used) and step % 1000 == 0 and ce_slow is not None:
+            if prev_var_ce is not None and lr_s <= 0.12:
+                rel_var = abs(prev_var_ce - ce_slow) / max(1e-4, prev_var_ce)
+                if rel_var < 0.015:
+                    flat_streak += 1
+                else:
+                    flat_streak = 0
+                if flat_streak >= 2 and (total_steps - step) > 4000:
+                    peak_active = True
+                    peak_used = True
+                    peak_start = step
+                    peak_rw_end = step + 1500
+                    peak_lr0 = lr_s
+                    print(
+                        f"  >>> [AUTO-PEAK TRIGGERED @ step {step:,}] ce_slow={ce_slow:.3f} (rel_var={rel_var:.4f}) "
+                        f"| smooth ramp {peak_lr0:.3f} -> {auto_peak:.2f} (1,500 steps) -> decay to {lr_min:.3f}",
+                        flush=True,
+                    )
+            prev_var_ce = ce_slow
 
         # Every 2,000 steps: bounded noise-free SmartLR adaptation using ce_slow trend
         if step > w_end and step % 2000 == 0 and ce_slow is not None:

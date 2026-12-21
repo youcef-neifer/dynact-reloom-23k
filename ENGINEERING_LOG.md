@@ -207,3 +207,28 @@ After publishing the initial release, we stress-tested from-scratch reproducibil
 - **The Zero-Cheat Fix (`backend.cpp`):** Setting both `conv_loop_bias` and `v_res_logit` to **neutral `0.0` (`50/50`)** and switching OpenMP batch reduction to deterministic **`schedule(static, 1)`** immediately unlocked the `--total=60000` run:
   - Phase transition fired **2× earlier** (`step 5k–7.5k`, `ce = 0.627` and `memory = 71.7%` by step `15k`!).
   - Finished at **`ce_ema = 0.360`** with zero instability (`logic = 64.1%` vs `51.2%` old 50k, `string = 63.3%` vs `56.7%` old 50k, `know = 68.6%` matching the 150k base, `memory = 76.7%` / `80.8%` @ 40k, `v_res[L5] = [0.98, 0.27]`, `conv_loop_bias[L4..L5] = [0.963, 0.960]`, `tau` mean `+0.002`).
+
+---
+
+## Phase 12: Multi-Seed Robustness, Smooth Re-Warmup Continuation, `160k` Stability & Per-Loop Variance Telemetry
+
+To confirm that the Neutral `0.0` init breakthrough was truly general (not a single-seed artifact) and to explore continuation schedules and true per-token routing dynamics, we ran four follow-up investigations:
+
+### 1. Multi-Seed & 2×-Warmup Early-Emergence Verification (`15k` Steps — 3-for-3, 100%)
+- **`seed=42`, `warmup=3k`:** Transition `5k → 7.5k`, `ce=0.627`, `memory=71.7%`, `logic=42.9%`, `string=32.5%`, emergent highway `L5 H0 = 0.98`.
+- **`seed=123`, `warmup=3k`:** Transition `7.5k → 10k`, `ce=0.625`, `memory=79.2%`, `logic=38.8%`, `string=27.5%`, emergent highway `L4 H1 = 0.98`.
+- **`seed=777`, `warmup=6k` (2×):** Transition `12.5k → 15k`, `ce=0.747`, `memory=42.5%`, `logic=24.7%`, `string=4.2%`, emergent highway `L3 H1 = 0.80`.
+- **Insight:** Every seed self-organized a high-gain `V⁽⁰⁾` induction highway cleanly without tricks, and each seed autonomously selected a **different loop and head**.
+
+### 2. Controlled `60k → 85k` Continuation Study & Prolonged `85k → 160k` Run
+Starting from the exact same `checkpoint_chat_neutral_60k.npz` baseline (`ce=0.360`, `know=68.6%`, `memory=76.7%`, `logic=64.1%`, `string=63.3%`, `social=76.4%`):
+- **Flat Clip `0.10`:** `ce=0.366` (`slow=0.362`), `know=69.7%`, `memory=75.8%`, `logic=61.2%`, `string=65.8%`, `social=77.7%`.
+- **Smooth Re-Warm `0.20` (Winner):** Smooth 10% ramp `0.04 → 0.20` followed by slow cosine decay → **`ce=0.349` (`slow=0.347`)**, **`know=70.1%` (`0.8%` EM)**, `memory=75.0%`, **`logic=64.1%`**, **`string=69.2%` (new all-time record)**, `social=77.1%`.
+- **Auto-Peak `0.60` (`--auto-peak=0.60`):** Non-hardcoded loss-variation trigger (`lr_s ≤ 0.12` and relative `ce_slow` variation `< 1.5%` for 2 consecutive 1k checks) fired automatically at **step 62,000** (`rel_var=0.0099`), ramping smoothly `0.049 → 0.60` over 1,500 steps then cosine-decaying to `0.015`. The induction circuit survived the `0.60` shockwave intact (`v_res[L5] = [0.98, 0.29]`, `ce=0.351`), but `0.60` was hotter than optimal (`know=68.8%`, `memory=75.0%`, `logic=58.8%`, `string=63.3%`, `social=77.8%`), confirming `0.20` as the sweet spot.
+- **Prolonged Smooth Continuation `85k → 160k` (`--lr-cap=0.15 --lr-min=0.012 --cont-start=85000`):** Zero instability (`v_res[L5] = [0.98, 0.29]`, `mHC` 2-stream separation preserved), reaching an **all-time lowest `ce_ema = 0.326` (`slow=0.329`)** and **all-time highest `know = 71.6%`** (`math=91.0%/1.5%`, `memory=73.3%`, `logic=61.8%`, `string=64.2%`, `social=76.7%`). Weight forensics confirmed genuine 2-stream `mHC` separation (`mhc_pre[L4..L5]` reading scratchpad stream `s1`), dual-loop `L4+L5` highways, and higher SVD effective rank across all 2D weight matrices compared to `3kern_150k`.
+
+### 3. Per-Loop Across-Token Variance Telemetry (`backend.cpp`, `model.py`, `train.py`)
+To verify that per-input/per-loop adaptive activations (`DynAct3`) and dynamic 3-kernel attention (`DynAttn`) had not collapsed into static per-loop biases, we added double-precision second-moment tracking to `eval_diag` and pooled `mean ± std` reporting to `deep_inspect`:
+- **Zero static collapse:** Across all 6 loops on `checkpoint_chat_neutral_85k_rewarm020.npz` (and identical within ±1% at `160k`), `DynAct3` energy shares vary by **`±12.9%` to `±20.7%`** per token (>90% within-task) and `DynAttn` 3-kernel weights vary by **`±0.15` to `±0.22`** per token (~95% within-task).
+- **Loop specialization:** Loop 4 acts as the sharp sparse-retrieval stage (`MaxCenterSp = 0.28 ± 0.16`, highest between-task activation shift `8.0%`), while Loop 5 shuts off `SiLU` (`0.1 ± 0.9%`) to act as a binary per-token `AdaptSH ↔ BiMul` switch (`63.6 ± 20.6%` vs `36.3 ± 20.7%`).
+

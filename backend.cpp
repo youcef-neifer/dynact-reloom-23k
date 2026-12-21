@@ -872,7 +872,12 @@ struct DiagResult {
     float sh_dead_pct;
     float task_energy[P_ACT];
     float loop_energy[L][P_ACT];
+    float loop_energy_std[L][P_ACT];
     float loop_rho[L];
+    float loop_kw[L][3];
+    float loop_kw_std[L][3];
+    float loop_ent[L];
+    float loop_ent_std[L];
     float exp_usage[E];
 };
 
@@ -2746,8 +2751,10 @@ struct Engine {
         const float* P_eval = use_ema ? ema_params.data() : params.data();
         float ok_c = 0, tot_c = 0, ok_e = 0, tot_e = 0;
         float k_sum = 0, z_sum = 0, d_sum = 0, ent_sum = 0, az_sum = 0, rho_sum = 0, vg_sum = 0, cg_sum = 0, shd_sum = 0;
-        float le[L][P_ACT] = {};
-        float lr[L] = {};
+        double le[L][P_ACT] = {}, le_sq[L][P_ACT] = {};
+        double lr[L] = {};
+        double lkw[L][3] = {}, lkw_sq[L][3] = {};
+        double lent[L] = {}, lent_sq[L] = {};
         float eu[E] = {};
 
         #pragma omp parallel num_threads(n_threads)
@@ -2757,8 +2764,10 @@ struct Engine {
 
             float l_okc = 0, l_totc = 0, l_oke = 0, l_tote = 0;
             float l_k = 0, l_z = 0, l_d = 0, l_ent = 0, l_az = 0, l_rho = 0, l_vg = 0, l_cg = 0, l_shd = 0;
-            float l_le[L][P_ACT] = {};
-            float l_lr[L] = {};
+            double l_le[L][P_ACT] = {}, l_le_sq[L][P_ACT] = {};
+            double l_lr[L] = {};
+            double l_lkw[L][3] = {}, l_lkw_sq[L][3] = {};
+            double l_lent[L] = {}, l_lent_sq[L] = {};
             float l_eu[E] = {};
 
             #pragma omp for schedule(static)
@@ -2823,13 +2832,17 @@ struct Engine {
                             }
                             float r0 = std::sqrt(e0 / M), r1 = std::sqrt(e1 / M), r2 = std::sqrt(e2 / M);
                             float rs = r0 + r1 + r2 + 1e-8f;
-                            l_le[l][0] += r0 / rs;
-                            l_le[l][1] += r1 / rs;
-                            l_le[l][2] += r2 / rs;
+                            double s0 = static_cast<double>(r0 / rs);
+                            double s1 = static_cast<double>(r1 / rs);
+                            double s2 = static_cast<double>(r2 / rs);
+                            l_le[l][0] += s0; l_le_sq[l][0] += s0 * s0;
+                            l_le[l][1] += s1; l_le_sq[l][1] += s1 * s1;
+                            l_le[l][2] += s2; l_le_sq[l][2] += s2 * s2;
                             l_shd += static_cast<float>(dead) / static_cast<float>(M);
 
-                            // Attention entropy, zero frac, dynamic Softmax share (rho), gates
-                            float ent_h = 0.0f, az_h = 0.0f, rho_h = 0.0f, vg_h = 0.0f;
+                            // Attention entropy, zero frac, dynamic 3-kernel weights, gates
+                            float ent_h = 0.0f, az_h = 0.0f, vg_h = 0.0f;
+                            float kw0_h = 0.0f, kw1_h = 0.0f, kw2_h = 0.0f;
                             for (int h = 0; h < H; ++h) {
                                 int zc = 0;
                                 float kw0 = tp.dyn_kw[h][t][0];
@@ -2844,13 +2857,23 @@ struct Engine {
                                     if (a > 1e-9f) ent_h -= a * std::log2(a);
                                 }
                                 az_h += static_cast<float>(zc) / static_cast<float>(t + 1);
-                                rho_h += kw0;
+                                kw0_h += kw0;
+                                kw1_h += kw1;
+                                kw2_h += kw2;
                                 vg_h += tp.v_gate[t][h];
                             }
-                            l_ent += ent_h / H;
+                            double ent_m = static_cast<double>(ent_h / H);
+                            double kw0_m = static_cast<double>(kw0_h / H);
+                            double kw1_m = static_cast<double>(kw1_h / H);
+                            double kw2_m = static_cast<double>(kw2_h / H);
+                            l_ent += static_cast<float>(ent_m);
                             l_az  += az_h / H;
-                            l_rho += rho_h / H;
-                            l_lr[l] += rho_h / H;
+                            l_rho += static_cast<float>(kw0_m);
+                            l_lr[l] += kw0_m;
+                            l_lkw[l][0] += kw0_m; l_lkw_sq[l][0] += kw0_m * kw0_m;
+                            l_lkw[l][1] += kw1_m; l_lkw_sq[l][1] += kw1_m * kw1_m;
+                            l_lkw[l][2] += kw2_m; l_lkw_sq[l][2] += kw2_m * kw2_m;
+                            l_lent[l] += ent_m;   l_lent_sq[l] += ent_m * ent_m;
                             l_vg  += vg_h / H;
                             l_cg  += tp.c_gate[t];
                         }
@@ -2867,7 +2890,15 @@ struct Engine {
                 ent_sum += l_ent; az_sum += l_az; rho_sum += l_rho; vg_sum += l_vg; cg_sum += l_cg; shd_sum += l_shd;
                 for (int l = 0; l < L; ++l) {
                     lr[l] += l_lr[l];
-                    for (int p = 0; p < P_ACT; ++p) le[l][p] += l_le[l][p];
+                    lent[l] += l_lent[l]; lent_sq[l] += l_lent_sq[l];
+                    for (int p = 0; p < P_ACT; ++p) {
+                        le[l][p] += l_le[l][p];
+                        le_sq[l][p] += l_le_sq[l][p];
+                    }
+                    for (int k = 0; k < 3; ++k) {
+                        lkw[l][k] += l_lkw[l][k];
+                        lkw_sq[l][k] += l_lkw_sq[l][k];
+                    }
                 }
                 for (int e = 0; e < E; ++e) eu[e] += l_eu[e];
             }
@@ -2879,6 +2910,7 @@ struct Engine {
         out->tot_ex = tot_e;
         if (collect_diag && tot_c > 0.0f) {
             float denom = tot_c * static_cast<float>(L);
+            double tc = static_cast<double>(tot_c);
             out->k_mean = k_sum / denom;
             out->zero_exp_pct = (z_sum / denom) * 100.0f;
             out->depth_mean = d_sum / tot_c;
@@ -2889,10 +2921,23 @@ struct Engine {
             out->conv_gate_pct = (cg_sum / denom) * 100.0f;
             out->sh_dead_pct = (shd_sum / denom) * 100.0f;
             for (int l = 0; l < L; ++l) {
-                out->loop_rho[l] = lr[l] / tot_c;
+                out->loop_rho[l] = static_cast<float>(lr[l] / tc);
+                double em = lent[l] / tc;
+                double ev = lent_sq[l] / tc - em * em;
+                out->loop_ent[l] = static_cast<float>(em);
+                out->loop_ent_std[l] = static_cast<float>(std::sqrt(ev > 0.0 ? ev : 0.0));
                 for (int p = 0; p < P_ACT; ++p) {
-                    out->loop_energy[l][p] = (le[l][p] / tot_c) * 100.0f;
+                    double m = le[l][p] / tc;
+                    double v = le_sq[l][p] / tc - m * m;
+                    out->loop_energy[l][p] = static_cast<float>(m * 100.0);
+                    out->loop_energy_std[l][p] = static_cast<float>(std::sqrt(v > 0.0 ? v : 0.0) * 100.0);
                     out->task_energy[p] += out->loop_energy[l][p] / L;
+                }
+                for (int k = 0; k < 3; ++k) {
+                    double m = lkw[l][k] / tc;
+                    double v = lkw_sq[l][k] / tc - m * m;
+                    out->loop_kw[l][k] = static_cast<float>(m);
+                    out->loop_kw_std[l][k] = static_cast<float>(std::sqrt(v > 0.0 ? v : 0.0));
                 }
             }
             for (int e = 0; e < E; ++e) out->exp_usage[e] = (eu[e] / denom) * 100.0f;

@@ -199,8 +199,12 @@ OMP_WAIT_POLICY=ACTIVE OMP_PROC_BIND=spread python3 benchmarks/run_vanilla_basel
 | `--steps=N` | `20000` | Number of steps to run in this invocation (chunk size). |
 | `--total=N` | `20000` | Total target step count for the WSD learning-rate schedule. |
 | `--eval-every=N` | `5000` | Run full 780-dialogue OOD EMA evaluation every `N` steps. |
-| `--lr-cap=F` | `1.05` | Upper cap on the LR schedule multiplier (use `0.10` for smooth low-LR continuation). |
-| `--lr-min=F` | `0.04` | Floor of the cosine decay multiplier (use `0.015` for 150k continuation). |
+| `--lr-cap=F` | `1.05` | Upper cap on the LR schedule multiplier (when `< 1.0` with `--resume`, performs a smooth 10% re-warmup `0.04 → lr_cap` followed by slow cosine decay to `--lr-min`; `0.20` is the verified continuation sweet spot). |
+| `--lr-min=F` | `0.04` | Floor of the cosine decay multiplier (use `0.015` for `85k` or `0.012` for `160k` continuation). |
+| `--cont-start=N` | `0` | Starting step of a continuation segment (sets the anchor for the 10% smooth re-warmup window). |
+| `--seed=N` | `42` | Random seed for weight initialization and batch sampling (verified 3-for-3 across seeds `42`, `123`, `777`). |
+| `--warmup=N` | `0` | Override warmup length in steps (`0` = default 5% of `--total`). |
+| `--auto-peak=F` | `0.0` | Optional non-hardcoded loss-variation-triggered LR peak (when `> 0`, triggers a 1,500-step smooth ramp to `F` once `lr_s ≤ 0.12` and relative `ce_slow` variation `< 1.5%` for two consecutive 1k checks). |
 
 ### RLVR Post-Training Mode (`python3 train.py --posttrain --chatbot ...`)
 | Flag | Default | Description |

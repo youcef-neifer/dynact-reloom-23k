@@ -30,7 +30,12 @@ class DiagResult(ctypes.Structure):
         ("sh_dead_pct", ctypes.c_float),
         ("task_energy", ctypes.c_float * 3),
         ("loop_energy", (ctypes.c_float * 3) * 6),
+        ("loop_energy_std", (ctypes.c_float * 3) * 6),
         ("loop_rho", ctypes.c_float * 6),
+        ("loop_kw", (ctypes.c_float * 3) * 6),
+        ("loop_kw_std", (ctypes.c_float * 3) * 6),
+        ("loop_ent", ctypes.c_float * 6),
+        ("loop_ent_std", ctypes.c_float * 6),
         ("exp_usage", ctypes.c_float * 8),
     ]
 
