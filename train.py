@@ -823,7 +823,9 @@ def _rubric_score_chatbot(gen_ids: np.ndarray, gen_len: int, gold: np.ndarray, g
             ml = min(len(gw_last), len(pw_last))
             c_last = sum(1 for k in range(ml) if gw_last[k] == pw_last[k]) / max(len(gw_last), len(pw_last), 1)
             if bucket == "logic":
-                payload_score = 0.30 * (0.45 * first_ok + 0.45 * last_ok + 0.10 * c_last)
+                # Penalize self-contradictory operand duplication (e.g. '114 is bigger than 114.')
+                dup_pen = 0.25 if (len(p_words) >= 3 and p_words[0] == p_words[-1] and g_words[0] != g_words[-1]) else 1.0
+                payload_score = 0.30 * dup_pen * (0.45 * first_ok + 0.45 * last_ok + 0.10 * c_last)
             else:
                 payload_score = 0.30 * (0.60 * last_ok + 0.30 * c_last + 0.10 * first_ok)
 
@@ -848,23 +850,23 @@ def _rubric_score_chatbot(gen_ids: np.ndarray, gen_len: int, gold: np.ndarray, g
 
 def run_chatbot_posttrain():
     """
-    2026 SOTA Chatbot RLVR (Dr. GRPO + DAPO + Verifiable Rubric + Token-Diff Negative Masking):
+    2026 SOTA Chatbot RLVR v2 (Tuned for DynAct5 + Per-Modulation):
       1. Dr. GRPO: unbiased group-centered advantage A_i = r_i - mean(r) (no /std(r) noise amplification!)
-      2. DAPO: Dynamic Sampling over 2x candidate prompts (100% active frontier groups) + Clip-Higher asymmetry
-               (positive advantages 1.25x, negative advantages 0.30x -> prevents entropy collapse)
-      3. 2026 Verifiable Rubric: exact (0.50) + payload/entity/digit-place (0.30) + structure (0.15) + length (0.05)
-      4. Token-Diff Negative Masking (TI-DPO/DHPO): on adv < 0 rollouts, mask out tokens matching the group's
-         best rollout so negative credit ONLY hits wrong decision tokens (zero collateral damage to shared syntax/know!)
-      5. MoE-stable gentle LR + 6-bucket Anchor SFT + KL anchor (beta_kl=0.003).
+      2. DAPO Frontier Sampling: 8 candidate prompts -> top 4 highest-spread groups (stays ~95%+ active even at CE=0.30!)
+         + Clip-Higher asymmetry (1.25x positive winners, 0.25x damped negatives)
+      3. Verifiable Rubric v2: exact (0.50) + payload/entity/digit-place + operand-distinctness (0.30) + structure (0.15) + length (0.05)
+      4. Token-Diff Negative Masking: negative credit ONLY hits tokens differing from the group's winning rollout
+      5. Modulator-Safe RLVR: gentler Adam LR on per-neuron/per-proj modulators (0.00018 vs 0.00050 Muon),
+         tighter KL trust region (beta_kl=0.005), 6-bucket Anchor SFT (0.60), and longer rollouts (max_new=52).
     """
     post_steps = 10000
     eval_every = 2500
     grpo_G = 4
-    grpo_temp = 0.72
+    grpo_temp = 0.78
     grpo_scale = 0.85
-    beta_kl = 0.003
-    from_ckpt = "checkpoint_chat_3kern_150k.npz"
-    out_ckpt = "checkpoint_chat_rlvr2026.npz"
+    beta_kl = 0.005
+    from_ckpt = "checkpoint_chat_dynact5_60k.npz"
+    out_ckpt = "checkpoint_chat_dynact5_rlvr.npz"
     for arg in sys.argv[1:]:
         if arg.startswith("--steps="):
             post_steps = int(arg.split("=")[1])
@@ -885,7 +887,7 @@ def run_chatbot_posttrain():
     engine.snapshot_ref(sync_params_to_ema=True)
 
     print(
-        f"=== C++26 2026-SOTA CHATBOT RLVR (Dr.GRPO + DAPO + Rubric + Token-Diff Masking) ===\n"
+        f"=== C++26 2026-SOTA CHATBOT RLVR v2 (DynAct5 + Per-Mod Tuned: Dr.GRPO + DAPO-8 + Rubric-v2 + Token-Diff) ===\n"
         f"Base checkpoint: {from_ckpt} @ step {base_step:,} | params={engine.n_params:,} (unchanged!)\n"
         f"Post steps={post_steps:,} | G={grpo_G} | temp={grpo_temp:.2f} | beta_kl={beta_kl:.4f} | ZERO OOD leakage",
         flush=True,
@@ -902,13 +904,13 @@ def run_chatbot_posttrain():
     for k, pool in data.reason_pools.items():
         b_map[k] = (pool.x, pool.y, pool.mask)
     all_bnames = list(b_map.keys())
-    # Verifiable RLVR rollout rotation: cover logic, string, memory, math, know
-    rl_cycle = ["memory", "logic", "string", "math", "logic", "string", "know", "math"]
+    # Verifiable RLVR rollout rotation: cover logic, string, memory, math, know, social
+    rl_cycle = ["memory", "logic", "string", "math", "logic", "string", "know", "logic", "social", "math"]
     rl_cycle = [k for k in rl_cycle if k in b_map]
 
     T_max = 128
     n_sft = len(all_bnames)  # 6 stratified SFT anchors (1 per bucket)
-    n_cand = 6               # DAPO dynamic sampling: roll out 6 candidate prompts, keep top 4 frontier groups!
+    n_cand = 8               # DAPO dynamic sampling: roll out 8 candidate prompts, keep top 4 frontier groups!
     n_keep = 4
     max_B = n_sft + n_keep * grpo_G
     bx = np.zeros((max_B, T_max), dtype=np.int32)
@@ -920,8 +922,8 @@ def run_chatbot_posttrain():
     rl_plens = np.zeros(n_cand, dtype=np.int32)
 
     rng = np.random.default_rng(202612)
-    # MoE-stable gentle LR matched to 150k cosine end (no step-2500 shock!)
-    lr_muon_max, lr_adam_max = 0.00055, 0.00024
+    # Modulator-safe gentle LR (crisp NorMuon on matrices, gentler Adam on DynAct5 & per-proj modulators)
+    lr_muon_max, lr_adam_max = 0.00050, 0.00018
     wd_circuit, wd_emb = 0.008, 0.0003
 
     t0 = time.time()
@@ -943,7 +945,7 @@ def run_chatbot_posttrain():
 
         bx.fill(0); by.fill(0); bm.fill(0); sw.fill(0.0)
 
-        # ---- Half A: 6-Bucket Stratified SFT Anchors (protects know/social/compare stability) ----
+        # ---- Half A: 6-Bucket Stratified SFT Anchors (protects know/social/memory stability) ----
         pos = 0
         for bname in all_bnames:
             xb, yb, mb = b_map[bname]
@@ -952,10 +954,10 @@ def run_chatbot_posttrain():
             bx[pos, :Tb] = xb[ri]
             by[pos, :Tb] = yb[ri]
             bm[pos, :Tb] = mb[ri]
-            sw[pos] = 0.55 / n_sft
+            sw[pos] = 0.60 / n_sft
             pos += 1
 
-        # ---- Half B: DAPO Dynamic Sampling (6 candidates -> top 4 frontier groups) + Dr.GRPO + Token-Diff ----
+        # ---- Half B: DAPO Dynamic Sampling (8 candidates -> top 4 frontier groups) + Dr.GRPO + Token-Diff ----
         rl_prompts.fill(0)
         rl_golds = []
         rl_gstrs = []
@@ -981,7 +983,7 @@ def run_chatbot_posttrain():
             rl_bkts.append(rk)
 
         out_ids, out_lens = engine.sample_rollouts(
-            rl_prompts, rl_plens, G=grpo_G, max_new=36, eos_id=EOS_ID, temp=grpo_temp, seed=step * 9973
+            rl_prompts, rl_plens, G=grpo_G, max_new=52, eos_id=EOS_ID, temp=grpo_temp, seed=step * 9973
         )
 
         # Score all n_cand groups with 2026 Verifiable Rubric and pick top n_keep frontier groups (highest reward spread)
@@ -1025,9 +1027,9 @@ def run_chatbot_posttrain():
                 raw_adv = float(rews[g]) - r_mean
                 if abs(raw_adv) < 1e-4:
                     continue
-                # DAPO Clip-Higher: boost positive winners (1.25x), damp negatives (0.30x)
-                adv = (1.25 * raw_adv) if raw_adv > 0.0 else (0.30 * raw_adv)
-                adv = float(np.clip(adv, -0.40, 1.25))
+                # DAPO Clip-Higher: boost positive winners (1.25x), gently damp negatives (0.25x) for modulator stability
+                adv = (1.25 * raw_adv) if raw_adv > 0.0 else (0.25 * raw_adv)
+                adv = float(np.clip(adv, -0.35, 1.25))
 
                 bx[pos, :pl] = rl_prompts[j, :pl]
                 if eff_gl > 1:
