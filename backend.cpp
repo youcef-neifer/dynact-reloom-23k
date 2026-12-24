@@ -6,11 +6,14 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace loom {
@@ -30,10 +33,12 @@ inline constexpr int ACT_R = 2;          // Per-neuron factorized DynAct5 router
 inline constexpr int QKV_R = 2;          // Per-projection factorized Q/K/V modulation rank
 inline constexpr int MTP_R = 8;          // Multi-Token Prediction low-rank bottleneck dim
 inline constexpr int MAX_T = 128;
-inline constexpr float INV_SQRT_DH = 0.25f;              // 1 / sqrt(16)
-inline constexpr float INV_SQRT_E  = 0.3535533905932738f;
-inline constexpr float RES_SCALE   = 0.4082482904638630f; // 1 / sqrt(6)
-inline constexpr float INV_SQRT_P  = 0.4472135954999579f; // 1 / sqrt(5)
+// C++26 P1383R2 constexpr <cmath>: exact compile-time transcendental constants
+inline constexpr float INV_SQRT_DH = 1.0f / std::sqrt(static_cast<float>(DH));
+inline constexpr float INV_SQRT_E  = 1.0f / std::sqrt(static_cast<float>(E));
+inline constexpr float RES_SCALE   = 1.0f / std::sqrt(static_cast<float>(L));
+inline constexpr float INV_SQRT_P  = 1.0f / std::sqrt(static_cast<float>(P_ACT));
+static_assert(D % 8 == 0 && M % 8 == 0 && DH == 16, "AVX2 vector width invariants");
 inline constexpr float RMS_EPS     = 1e-6f;
 
 // Flat parameter offsets
@@ -183,6 +188,8 @@ inline void gemm_nt_d32(const float* __restrict X, int ldX,
                         const float* __restrict W,
                         float* __restrict Y, int ldY,
                         int T, int Rows) noexcept {
+    [[assume(T > 0 && T <= MAX_T)]];
+    [[assume(Rows > 0)]];
     int t = 0;
     for (; t + 4 <= T; t += 4) {
         const float* x0 = X + (t + 0) * ldX;
@@ -619,16 +626,13 @@ inline float fast_exp(float x) noexcept {
     int k = static_cast<int>(fx >= 0.0f ? (fx + 0.5f) : (fx - 0.5f));
     float r = x - static_cast<float>(k) * ln2;
     float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * 0.041666668f)));
-    uint32_t bits = static_cast<uint32_t>(k + 127) << 23;
-    float pow2k;
-    std::memcpy(&pow2k, &bits, sizeof(float));
-    return p * pow2k;
+    const uint32_t bits = static_cast<uint32_t>(k + 127) << 23;
+    return p * std::bit_cast<float>(bits);
 }
 
 inline float fast_sigmoid(float x) noexcept { return 1.0f / (1.0f + fast_exp(-x)); }
 inline float fast_log(float x) noexcept {
-    uint32_t bits;
-    std::memcpy(&bits, &x, sizeof(float));
+    uint32_t bits = std::bit_cast<uint32_t>(x);
     int e = static_cast<int>((bits >> 23) & 0xFF) - 127;
     bits = (bits & 0x007FFFFFu) | 0x3F800000u;
     float m;
@@ -721,38 +725,46 @@ inline float dot16(const float* __restrict a, const float* __restrict b) noexcep
     return hsum256(s);
 }
 
-// ---------------- Precomputed Tables (RoPE + log_pos) ----------------
+// ---------------- C++26 Compile-Time Precomputed Tables (P1383R2 constexpr <cmath>) ----------------
 struct StaticTables {
-    alignas(32) float rope_cos[MAX_T][DH / 2];
-    alignas(32) float rope_sin[MAX_T][DH / 2];
-    alignas(32) float log_pos[MAX_T];
-
-    StaticTables() {
-        constexpr int half = DH / 2;
-        for (int t = 0; t < MAX_T; ++t) {
-            log_pos[t] = std::log(static_cast<float>(t + 2));
-            for (int i = 0; i < half; ++i) {
-                float inv_f = 1.0f / std::pow(1000.0f, static_cast<float>(i) / static_cast<float>(half));
-                float ang = static_cast<float>(t) * inv_f;
-                rope_cos[t][i] = std::cos(ang);
-                rope_sin[t][i] = std::sin(ang);
-            }
-        }
-    }
+    alignas(32) float rope_cos[MAX_T][DH / 2]{};
+    alignas(32) float rope_sin[MAX_T][DH / 2]{};
+    alignas(32) float log_pos[MAX_T]{};
 };
 
-// ---------------- Per-Thread Workspace (Zero Heap Allocations!) ----------------
-// NeuroAttn chunk: per-neuron attention gate g=2*sigmoid(s) in [0,2] and attention-readout context
-inline void na_chunk(const float* na_vp, const float* na_nbp, const float* na_wp, int m,
-                     __m256 vgs, __m256 vc0, __m256 vc1, __m256 vac0, __m256 vac1,
-                     __m256& vg, __m256& vctx) noexcept {
-    __m256 sx = _mm256_fmadd_ps(vc0, _mm256_loadu_ps(na_vp + m),
-                _mm256_fmadd_ps(vc1, _mm256_loadu_ps(na_vp + M + m),
-                _mm256_add_ps(vgs, _mm256_loadu_ps(na_nbp + m))));
-    vg = _mm256_mul_ps(_mm256_set1_ps(2.0f), fast_sigmoid8(sx));
-    vctx = _mm256_fmadd_ps(vac0, _mm256_loadu_ps(na_wp + m),
-           _mm256_mul_ps(vac1, _mm256_loadu_ps(na_wp + M + m)));
+consteval StaticTables make_static_tables() noexcept {
+    StaticTables tbl{};
+    constexpr int half = DH / 2;
+    for (int t = 0; t < MAX_T; ++t) {
+        tbl.log_pos[t] = std::log(static_cast<float>(t + 2));
+        for (int i = 0; i < half; ++i) {
+            const float inv_f = 1.0f / std::pow(1000.0f, static_cast<float>(i) / static_cast<float>(half));
+            const float ang = static_cast<float>(t) * inv_f;
+            tbl.rope_cos[t][i] = std::cos(ang);
+            tbl.rope_sin[t][i] = std::sin(ang);
+        }
+    }
+    return tbl;
 }
+
+inline constexpr StaticTables TABLES = make_static_tables();
+
+// ---------------- Per-Thread Workspace (Zero Heap Allocations!) ----------------
+// C++26 static operator() functor: per-neuron attention gate g=2*sigmoid(s) in [0,2] + attention readout
+struct NeuroAttnGate {
+    static inline void operator()(const float* __restrict na_vp, const float* __restrict na_nbp,
+                                  const float* __restrict na_wp, int m,
+                                  __m256 vgs, __m256 vc0, __m256 vc1, __m256 vac0, __m256 vac1,
+                                  __m256& vg, __m256& vctx) noexcept {
+        __m256 sx = _mm256_fmadd_ps(vc0, _mm256_loadu_ps(na_vp + m),
+                    _mm256_fmadd_ps(vc1, _mm256_loadu_ps(na_vp + M + m),
+                    _mm256_add_ps(vgs, _mm256_loadu_ps(na_nbp + m))));
+        vg = _mm256_mul_ps(_mm256_set1_ps(2.0f), fast_sigmoid8(sx));
+        vctx = _mm256_fmadd_ps(vac0, _mm256_loadu_ps(na_wp + m),
+               _mm256_mul_ps(vac1, _mm256_loadu_ps(na_wp + M + m)));
+    }
+};
+inline constexpr NeuroAttnGate na_chunk{};
 
 struct LoopTape {
     alignas(32) float h_prev[MAX_T][D];
@@ -830,14 +842,18 @@ struct SampleWorkspace {
     float tok_conf[MAX_T];
 
     LoopTape tape[L];
-    // T-packed contiguous attention arena: 3 planes (psm, rsp, rmc) — psp & pmc computed in-register (40% less L2/L3 traffic!)
-    alignas(32) float attn_arena[L * 3 * H * MAX_T * MAX_T];
-    inline float* attn_psm(int l, int h, int i, int T) noexcept { return attn_arena + ((l * 3 + 0) * H + h) * (T * T) + i * T; }
-    inline float* attn_rsp(int l, int h, int i, int T) noexcept { return attn_arena + ((l * 3 + 1) * H + h) * (T * T) + i * T; }
-    inline float* attn_rmc(int l, int h, int i, int T) noexcept { return attn_arena + ((l * 3 + 2) * H + h) * (T * T) + i * T; }
-    inline const float* attn_psm(int l, int h, int i, int T) const noexcept { return attn_arena + ((l * 3 + 0) * H + h) * (T * T) + i * T; }
-    inline const float* attn_rsp(int l, int h, int i, int T) const noexcept { return attn_arena + ((l * 3 + 1) * H + h) * (T * T) + i * T; }
-    inline const float* attn_rmc(int l, int h, int i, int T) const noexcept { return attn_arena + ((l * 3 + 2) * H + h) * (T * T) + i * T; }
+    // C++26 deducing-this + L1d-dealiased 3-plane attention arena (psm, rsp, rmc)
+    static constexpr int ATTN_PLANE_PAD = 16;
+    alignas(32) float attn_arena[L * 3 * H * (MAX_T * MAX_T + ATTN_PLANE_PAD)];
+    inline auto* attn_psm(this auto&& self, int l, int h, int i, int T) noexcept {
+        return self.attn_arena + ((l * 3 + 0) * H + h) * (T * T + ATTN_PLANE_PAD) + i * T;
+    }
+    inline auto* attn_rsp(this auto&& self, int l, int h, int i, int T) noexcept {
+        return self.attn_arena + ((l * 3 + 1) * H + h) * (T * T + ATTN_PLANE_PAD) + i * T;
+    }
+    inline auto* attn_rmc(this auto&& self, int l, int h, int i, int T) noexcept {
+        return self.attn_arena + ((l * 3 + 2) * H + h) * (T * T + ATTN_PLANE_PAD) + i * T;
+    }
 
     // Backward scratch buffers
     alignas(32) float dh_out[MAX_T][D];
@@ -985,7 +1001,7 @@ struct DiagResult {
 // ---------------- Engine ----------------
 struct Engine {
     static constexpr int N_PARAMS = Layout::TOTAL;
-    StaticTables tables;
+    static constexpr const StaticTables& tables = TABLES;
 
     std::vector<float> params;
     std::vector<float> ema_params;
@@ -1135,6 +1151,7 @@ struct Engine {
                         float& out_l1, float& out_af, float& out_depth,
                         const float* P_override = nullptr,
                         const uint8_t* mask = nullptr) const {
+        [[assume(T > 0 && T <= MAX_T)]];
         const float* P = P_override ? P_override : params.data();
         const float* tok_emb = P + Layout::tok_emb;
         for (int t = 0; t < T; ++t) {
@@ -1818,6 +1835,7 @@ struct Engine {
     // Exact Backward pass for ONE sample, accumulating into thread-local grad buffer G
     float backward_sample(const int32_t* x_ids, const int32_t* y_ids, const uint8_t* mask,
                           int T, float inv_batch_mask, float inv_B, SampleWorkspace& w, float* G) const {
+        [[assume(T > 0 && T <= MAX_T)]];
         const float* P = params.data();
         const float* tok_emb = P + Layout::tok_emb;
         float* g_tok_emb = G + Layout::tok_emb;
