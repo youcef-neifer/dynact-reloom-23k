@@ -33,7 +33,7 @@ def deep_inspect(engine: LoomEngine, eval_splits):
     loop_kws_t = np.zeros((n_t, 6, 3), dtype=np.float64)
     loop_ent_t = np.zeros((n_t, 6), dtype=np.float64)
     loop_ents_t = np.zeros((n_t, 6), dtype=np.float64)
-    exp_u = np.zeros(8, dtype=np.float64)
+    exp_u = np.zeros(24, dtype=np.float64)
 
     for ti, (tname, (x, y, m, _)) in enumerate(eval_splits.items()):
         # Subsample up to 200 for fast diagnostic readout
@@ -47,7 +47,7 @@ def deep_inspect(engine: LoomEngine, eval_splits):
             for k in range(3):
                 loop_kw_t[ti, l, k] = res.loop_kw[l][k]
                 loop_kws_t[ti, l, k] = res.loop_kw_std[l][k]
-        for e in range(8):
+        for e in range(24):
             exp_u[e] += res.exp_usage[e]
 
         print(

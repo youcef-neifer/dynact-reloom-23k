@@ -36,7 +36,7 @@ class DiagResult(ctypes.Structure):
         ("loop_kw_std", (ctypes.c_float * 3) * 6),
         ("loop_ent", ctypes.c_float * 6),
         ("loop_ent_std", ctypes.c_float * 6),
-        ("exp_usage", ctypes.c_float * 8),
+        ("exp_usage", ctypes.c_float * 24),
     ]
 
 
