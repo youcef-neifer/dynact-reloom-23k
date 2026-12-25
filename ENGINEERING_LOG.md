@@ -365,6 +365,12 @@ Completing the 2×2 factorial (`ReLU vs. Softmax DynAct5` × `Protected vs. Full
 - **Substation 0 Proof:** Total copy failures were **cut in half** (`memory: 58→29`, `string: 69→33`, `logic: 39→23`) and **`L5_FFN_OVERWRITE` dropped to `0.0%`** (`0/29` memory, `1/33` string, `0/23` logic).
 - **Double-Attenuation Discovery on `know` & `social`:** Combining Softmax `DynAct5` (`sum(w_p) = 1.0`) *and* `(1 - p_bridge) w2 → s0` (`p_bridge = 52–53%` at `L2–L5`) double-attenuated `w2 → s0` (`||ffn_s0||[L5] = 0.46`, `L1` spiked to `18.24`), turning `s0` into a pure copy pipe that starved weight-generated text (`know EM = 0.8%`, `Template CE = 0.526`, `Entity 1st-Char = 66.2%`, garbled autoregressive `know`/`social`). This directly motivates **`v3.10`**: a learned per-loop `harv_s0_gate[L]` (`+6` params, `58,830` total).
 
+### NeuroAttn v3.10 (`600d506`, `58,830`p, `+6` Params): Learned Per-Loop `harv_s0_gate[L]` — Best Overall 60k Champion
+Replaced hardcoded `w2 → s0` scaling with $w_{s_0}(l) = 1 - \sigma(g_l)\cdot p_{\text{bridge}}$ (neutral `0.0` init; exact FD gradcheck `cos = +0.99988, ratio = 0.971`):
+- **Autonomous U-Shape Discovery:** From uniform `0.50` init, the network self-organized $\alpha(L_0 \dots L_5) = [0.533,\; 0.270,\; 0.193,\; 0.236,\; \mathbf{0.073},\; \mathbf{0.599}]$ — protecting `s0` at `L0` and `L5` (`0/39 = 0.0%` `L5_FFN_OVERWRITE` on `memory`) while opening `L4` wide (`92.7%` full `w2 → s0`) for factual writes!
+- **Best All-Around 60k Benchmark (`checkpoint_chat_neuroattn_v310_60k.npz`, `26.97 ms/step`):** `ce_ema = 0.163 (slow = 0.167)`, **`memory = 99.1% / 90.0% EM`** (`CE = 0.0849`; peaked **`93.3%`** @ 40k!), **`logic = 98.0% / 75.9% EM`** (all-time record **`CE = 0.0848`**!), **`string = 98.1% / 75.8% EM`** (peaked **`80.0%`** @ 40k!), **`Template CE = 0.3360`** (all-time lowest!), `know = 88.4% / 6.9% EM` (cured `v3.9`'s autoregressive collapse: exact `"The capital of Japan is Tokyo."`, `"Germany → Berlin"`, `"Egypt → Cairo"`), `L5 64D = 49.25/64`.
+
+
 
 
 
