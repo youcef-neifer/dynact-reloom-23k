@@ -26,6 +26,7 @@ All models are trained on the **exact same 386,388-dialogue dataset** ($V = 87$ 
 | **NeuroAttn v3.6b** *(Full `w2→s0` + `pb·w2→s1` + Voltage Reg.)* | `58,824` | 60k | `0.175` | `67.5%` | `60.6%` | `70.8%` | `88.7% /` **`16.2%`** | `90.5% / 2.5%` |
 | **NeuroAttn v3.7** *(Decoupled Tri-Role + Softmax `DynAct5`)* | `58,824` | 60k | `0.181` | `75.0%` | `64.1%` | `70.8%` | `87.9% / 13.8%` *(**82.3%** 1st-ch)* | `88.9% / 0.0%` |
 | **NeuroAttn v3.10** *(+ Learned `harv_s0_gate[L]`, `+6`p)* | `58,830` | 60k | `0.167` | **`90.0%`** *(93.3% pk)* | **`75.9%`** | `75.8%` *(80.0% pk)* | `88.4% / 6.9%` *(**0.336** tmpl)* | `90.2% / 0.0%` |
+| **NeuroAttn v3.11** *(+ Shared `mhc_read_w[D]`, `+32`p)* | `58,862` | 60k | `0.170` | `84.2%` | `75.3%` | **`77.5%`** | `87.6% / 0.0%` *(L0-L2 s1-sat.)* | `86.9% / 0.0%` |
 
 ### Architecture Overview
 

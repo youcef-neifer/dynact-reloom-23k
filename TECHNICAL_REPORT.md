@@ -337,6 +337,7 @@ All metrics below are extracted directly from saved `.npz` EMA checkpoints and r
 | **NeuroAttn v3.8** *(Neg. Ablation: `5×` `route_bal`)* | `58,824` | 60k | `0.203` | `84.3% / 4.6%` *(70.8% 1st-ch)* | `69.2%` | `51.8%` | `65.8%` | `86.9% / 2.5%` |
 | **NeuroAttn v3.9** (`v3.7` + `(1-p_b) w2→s0`, 2×2 test) | `58,824` | 60k | `0.167` | `87.7% / 0.8%` *(double-atten.)* | `84.2%` (`0.0686`) | `75.9%` (`0.0971`) | **`76.7%`** (`0.0785`) | `90.0% / 0.0%` |
 | **NeuroAttn v3.10** (+ Learned `harv_s0_gate[L]`, `+6`p) | `58,830` | 60k | `0.167` | `88.4% / 6.9%` *(**0.336** tmpl)* | **`90.0%`** *(93.3% pk)* | **`75.9%`** (`0.0848`) | `75.8%` *(80.0% pk)* | `90.2% / 0.0%` |
+| **NeuroAttn v3.11** (+ Shared `mhc_read_w[D]`, `+32`p) | `58,862` | 60k | `0.170` | `87.6% / 0.0%` *(L4→L5 `+120`)* | `84.2%` (`0.0888`) | `75.3%` (`0.1012`) | **`77.5%`** (`0.0962`) | `86.9% / 0.0%` |
 
 ### 9.4 5-Substation Electrical-Grid Telemetry & Surgical Measurement Audit
 

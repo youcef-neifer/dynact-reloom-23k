@@ -390,6 +390,55 @@ def main():
                 print(f"  {tname:15s} | PASS(n={n_pass:4d}): src_mass={np.mean(pass_src):.3f} max_a={np.mean(pass_max):.3f} ent={np.mean(pass_ent):.2f}b (mid5_ok={100*pass_mid5_ok/n_pass:4.1f}%)")
                 print(f"                  | FAIL(n={n_fail:4d}): src_mass={np.mean(fail_src):.3f} max_a={np.mean(fail_max):.3f} ent={np.mean(fail_ent):.2f}b | Attn_WRONG={fail_attn_wrong}/{n_fail} ({100*fail_attn_wrong/n_fail:4.1f}%) | L5_FFN_OVERWRITE={fail_mid5_ok}/{n_fail} ({100*fail_mid5_ok/n_fail:4.1f}%) | L4_mid_ok={fail_mid4_ok}/{n_fail}")
 
+        if eng.n_params >= 58862:
+            print("\n[7b] PER-DOMAIN INPUT-DEPENDENT HARVARD READOUT r_rd = sig(mhc_read[l] + dot(mhc_read_w, x_norm))")
+            s_n2, _ = off["norm2"]
+            norm2_w = P_ema[s_n2:s_n2 + L * D].reshape(L, D)
+            s_mr, _ = off["mhc_read"]
+            mhc_rb = P_ema[s_mr:s_mr + L]
+            s_hg, _ = off["harv_s0_gate"]
+            harv_a = 1.0 / (1.0 + np.exp(-P_ema[s_hg:s_hg + L]))
+            s_rw, _ = off["mhc_read_w"]
+            r_w = P_ema[s_rw:s_rw + D]
+            print(f"  harv_alpha(L0..L5) = {[round(float(x), 3) for x in harv_a]} | ||mhc_read_w||_2 = {float(np.linalg.norm(r_w)):.3f} (rms={float(np.sqrt(np.mean(r_w*r_w))):.3f})")
+            for tname in SPLITS:
+                x_arr, y_arr, m_arr, pairs = ds.eval_splits[tname]
+                vals_l = [[] for _ in range(L)]
+                ent1_l5 = []
+                for i in range(min(len(x_arr), 80)):
+                    rx, ry, rm = x_arr[i], y_arr[i], m_arr[i]
+                    te = len(rx)
+                    while te > 1 and rx[te - 1] == 0:
+                        te -= 1
+                    mi = np.where(rm[:te] > 0)[0]
+                    if len(mi) == 0:
+                        continue
+                    xc = np.ascontiguousarray(rx[:te], dtype=np.int32)
+                    aw = np.empty((L, H_ATTN, te, te), dtype=np.float32)
+                    hm = np.empty((L, te, D), dtype=np.float32)
+                    ho = np.empty((L, te, D), dtype=np.float32)
+                    lib.loom_attn_probe(
+                        eng.ptr, xc.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), te, 1,
+                        aw.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        hm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        ho.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    )
+                    for l in range(L):
+                        xn = rmsnorm_np(hm[l, mi], norm2_w[l])
+                        r_tok = 1.0 / (1.0 + np.exp(-(mhc_rb[l] + xn @ r_w)))
+                        vals_l[l].append(r_tok)
+                    if tname == "chat_know_ood":
+                        _, g_str = pairs[i]
+                        sp = (g_str.index(" is ") + 4) if " is " in g_str else (len(g_str) // 2)
+                        if sp < len(mi):
+                            pos = mi[sp]
+                            xn5 = rmsnorm_np(hm[5, pos:pos + 1], norm2_w[5])
+                            ent1_l5.append(float(1.0 / (1.0 + np.exp(-(mhc_rb[5] + (xn5 @ r_w)[0])))))
+                means = [round(float(np.concatenate(vals_l[l]).mean()), 3) for l in range(L)]
+                std5 = float(np.concatenate(vals_l[5]).std())
+                extra = f" | ent1_L5={np.mean(ent1_l5):.3f}±{np.std(ent1_l5):.3f}" if ent1_l5 else ""
+                print(f"  {tname:15s} | read_s0(L0..L5)={means} | L5_std={std5:.3f}{extra}")
+
 
 def _build_layout():
     N_ATTN, H, DH, D_EXP, P_ACT, ACT_R, NA_R, NA_R_LOW, NA_ROLES, FW_R, QKV_R, MTP_R, MAX_T = 2, 2, 16, 16, 5, 2, 4, 2, 2, 8, 2, 8, 128
@@ -416,6 +465,9 @@ def _build_layout():
     add("fw_k", FW_R * D); add("fw_v", FW_D * D); add("fw_q", FW_R * D); add("fw_gate_w", 2 * D); add("fw_gate_b", L * 2)
     add("fw_rot", FW_D * FW_D); add("fw_u", NA_R_LOW * FW_D); add("na_br_s", M_n); add("na_br_w", NA_R_LOW * M_n)
     add("loop_emb", L * D); add("exp_route_w", E * D); add("exp_route_attn", E * D); add("exp_route_bind", E); add("exp_route_bias", L * E)
+    add("halt_delta_scale", L); add("halt_bias", L); add("in_gate", L); add("loop_mix", L * L)
+    add("mhc_mix", L); add("mhc_pre", L); add("mhc_post", L * 2); add("mhc_read", L)
+    add("harv_s0_gate", L); add("mhc_read_w", D)
     return off
 
 
