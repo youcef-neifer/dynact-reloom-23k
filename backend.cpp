@@ -772,7 +772,7 @@ inline constexpr float BUS_REG_C    = 1.0f / (static_cast<float>(D) * BUS_REG_VM
     for (int k = 0; k < D_EXP; ++k) {
         const float zg_k = zg[k];
         const float pb_k = pb[k];
-        __m256 vzgi = _mm256_set1_ps(zg_k);
+        __m256 vzgi = _mm256_set1_ps(zg_k * (1.0f - pb_k));
         __m256 vzgd = _mm256_set1_ps(zg_k * pb_k);
         const float* wr = w2_base + k * D;
         __m256 w0 = _mm256_loadu_ps(wr),      w1r = _mm256_loadu_ps(wr + 8);
@@ -802,9 +802,10 @@ inline constexpr float BUS_REG_C    = 1.0f / (static_cast<float>(D) * BUS_REG_VM
     for (int k = 0; k < D_EXP; ++k) {
         const float zg_k = zg[k];
         const float pb_k = pb[k];
-        dzg_raw[k]  = dzgi_raw[k] + pb_k * dzgd_raw[k];
-        dpb_harv[k] = zg_k * dzgd_raw[k];
-        axpy32_pre(gw2_base + k * D, dm0,  dm1,  dm2,  dm3,  zg_k);
+        const float om_pb = 1.0f - pb_k;
+        dzg_raw[k]  = om_pb * dzgi_raw[k] + pb_k * dzgd_raw[k];
+        dpb_harv[k] = zg_k * (dzgd_raw[k] - dzgi_raw[k]);
+        axpy32_pre(gw2_base + k * D, dm0,  dm1,  dm2,  dm3,  zg_k * om_pb);
         axpy32_pre(gw2_base + k * D, dmd0, dmd1, dmd2, dmd3, zg_k * pb_k);
     }
 }
