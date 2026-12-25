@@ -260,14 +260,16 @@ OMP_WAIT_POLICY=ACTIVE OMP_PROC_BIND=spread python3 -u train.py --chatbot --resu
 ```
 
 ### Unified High-Signal Grid Telemetry ([`tools/grid_telemetry.py`](tools/grid_telemetry.py))
-Run the permanent 5-panel diagnostic suite on any `v3.3+` checkpoint:
+Run the permanent 6-panel diagnostic suite on any `v3.3+` checkpoint (add `--knockout` for the 16-pathway zero-shot neuron decision knockout):
 ```bash
 python3 tools/grid_telemetry.py checkpoint_chat.npz
+python3 tools/grid_telemetry.py checkpoint_chat.npz --knockout
 ```
-This outputs five verified high-signal panels:
+This outputs six verified high-signal panels:
 1. **Exact EMA Benchmark:** Exact cross-entropy (`CE`), char accuracy, and exact match (`EM`) on all 6 OOD splits.
-2. **Surgical `chat_know_ood` Decomposition:** Splits `6,061` tokens into **Template (`2,761`)**, **Entity Body (`3,300`)**, and **Entity 1st-Char (`130`, true associative recall)** with CE, accuracy, median $p_{\text{gold}}$, and probability-bin distribution.
-3. **64D `[s0 || s1]` Harvard Address Space & Tri-Role/STM:** Effective SVD rank (`s0`, `s1`, `[s0||s1]`), $\cos(s_0, s_1)$, Tri-Role shares (`p_ffn`, `p_attn`, `p_bridge`), and Delta-Rule STM norms per loop.
+2. **64D `[s0 || s1]` Harvard Address Space & Tri-Role/STM:** Effective SVD rank (`s0`, `s1`, `[s0||s1]`), $\cos(s_0, s_1)$, Tri-Role shares (`p_ffn`, `p_attn`, `p_bridge`), and Delta-Rule STM norms per loop.
+3. **Logit-Lens `L3 → L4 → L5` Flip Matrix & Surgical Entity 1st-Char:** Exact `+fixed / -broken` transitions plus Template (`2,761`) vs. Entity Body (`3,300`) vs. Entity 1st-Char (`130`, true associative recall) CE, accuracy, and median $p_{\text{gold}}$.
 4. **Power Flow (Substation 2):** Per-loop L2 norms `||h_in||`, `||attn_d||`, `||ffn_s0||`, `||ffn_s1||`, `||s0_out||`, `||s1_out||`.
-5. **Logit-Lens `L3 → L4 → L5` & Flip Matrix (Substation 5):** Exact `+fixed / -broken` token transitions across the final two recurrent loops.
+5. **Substation 3 — MoE Routing Anatomy:** Marginal $H(E)$, Per-Sequence $H_{\text{seq}}(E)$, Pairwise Co-Occurrence $H(E_2 \mid E_1)$, exact Entity 1st-Char conditional routing $H(E \mid \text{ent1})$, and Router Key SVD rank / cosine geometry.
+6. **Neuron Decision Weight Health (+ `--knockout`):** RMS, max`|w|`, and near-zero % across all 18,398 neuron-selection parameters, plus optional 16-pathway zero-shot `ΔCE` knockout.
 
