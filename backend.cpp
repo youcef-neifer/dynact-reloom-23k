@@ -3792,19 +3792,29 @@ struct Engine {
 
         orthogrok_step(G0, lr_muon, lr_adam, wd_circuit, wd_emb);
 
-        // DeepSeek-V3 auxiliary-loss-free load-balancing bias update for the 23 routed experts (E0 is shared!)
-        for (int l = 0; l < L; ++l) {
-            route_bal[l][0] = 0.0f;
-            uint64_t tot_e = 0;
-            uint32_t cnt_e[E]{};
-            for (int th = 0; th < n_threads; ++th) {
-                for (int e = 1; e < E; ++e) { cnt_e[e] += ws[th].exp_cnt[l][e]; tot_e += ws[th].exp_cnt[l][e]; }
-            }
-            if (tot_e > 0) {
-                float avg = static_cast<float>(tot_e) / static_cast<float>(E - 1);
-                for (int e = 1; e < E; ++e) {
-                    float diff = static_cast<float>(cnt_e[e]) - avg;
-                    route_bal[l][e] = std::clamp(route_bal[l][e] - (diff > 0.0f ? 0.002f : -0.002f), -1.5f, 1.5f);
+        // NeuroAttn v3.8 (Fix #4): Proportional, zero-centered, LR-coupled DeepSeek-V3 load-balancing bias (0 extra params)
+        const float bal_lr = 2.0f * lr_adam; // strong during exploration, freezes smoothly during cosine decay
+        if (bal_lr > 0.0f) {
+            for (int l = 0; l < L; ++l) {
+                route_bal[l][0] = 0.0f;
+                uint64_t tot_e = 0;
+                uint32_t cnt_e[E]{};
+                for (int th = 0; th < n_threads; ++th) {
+                    for (int e = 1; e < E; ++e) { cnt_e[e] += ws[th].exp_cnt[l][e]; tot_e += ws[th].exp_cnt[l][e]; }
+                }
+                if (tot_e > 0) {
+                    float avg = static_cast<float>(tot_e) / static_cast<float>(E - 1);
+                    float inv_avg = 1.0f / (avg + 1e-6f);
+                    float mean_rb = 0.0f;
+                    for (int e = 1; e < E; ++e) {
+                        float rel = std::clamp((static_cast<float>(cnt_e[e]) - avg) * inv_avg, -2.0f, 2.0f);
+                        route_bal[l][e] -= bal_lr * rel;
+                        mean_rb += route_bal[l][e];
+                    }
+                    mean_rb /= static_cast<float>(E - 1);
+                    for (int e = 1; e < E; ++e) {
+                        route_bal[l][e] = std::clamp(route_bal[l][e] - mean_rb, -3.5f, 3.5f);
+                    }
                 }
             }
         }
