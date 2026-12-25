@@ -232,3 +232,98 @@ To verify that per-input/per-loop adaptive activations (`DynAct3`) and dynamic 3
 - **Zero static collapse:** Across all 6 loops on `checkpoint_chat_neutral_85k_rewarm020.npz` (and identical within ±1% at `160k`), `DynAct3` energy shares vary by **`±12.9%` to `±20.7%`** per token (>90% within-task) and `DynAttn` 3-kernel weights vary by **`±0.15` to `±0.22`** per token (~95% within-task).
 - **Loop specialization:** Loop 4 acts as the sharp sparse-retrieval stage (`MaxCenterSp = 0.28 ± 0.16`, highest between-task activation shift `8.0%`), while Loop 5 shuts off `SiLU` (`0.1 ± 0.9%`) to act as a binary per-token `AdaptSH ↔ BiMul` switch (`63.6 ± 20.6%` vs `36.3 ± 20.7%`).
 
+---
+
+## Phase 13: Per-Neuron `DynAct5`, AdaLN-Zero Per-Modulation & `RLVR v2` (`exp/neuroattn-v3` Foundation)
+
+Moving from the `23,280`-parameter `main` branch onto the experimental research branch (`exp/neuroattn-v3`), we shifted focus from chasing a fixed 93 KB ceiling to **deterministic, telemetry-driven science at ultra-small scale (`24k–59k` params)**: isolating one causal mechanism at a time so we can build a verified scaling playbook before later scaling to millions of parameters.
+
+- **Factorized Per-Neuron `DynAct3` (`874fa9a`, `24,496`p) → QKV Modulation (`48ec98d`, `25,584`p) → Full Per-Modulation (`6996cdd`, `26,544`p):** Replacing global activation routing with a rank-2 factorized per-neuron router (`act_u`, `act_v`, `act_nb`) and per-loop/per-input QKV & projection channel modulation reached `ce_slow = 0.339`, `logic = 65.3%`, `social = 86.7%` at 100k.
+- **`DynAct5` + AdaLN-Zero + Tiny Gate WD (`6121d74`, `27,132`p):** Expanded the per-neuron activation bank to **5 primitives** (`AdaptSH`, `SiLU`, `BiMul`, `Tanh`, `Gauss`) with tiny gate weight decay and AdaLN-Zero modulation: at 60k, **`ce_slow = 0.303`**, `know = 72.0%`, `memory = 88.3%`, `logic = 70.6%`, `string = 70.8%`, `social = 83.6%`.
+- **`RLVR v2` (`be79186`):** Added a rollout distinctness penalty, DAPO frontier filtering, and social cycling to post-training.
+
+---
+
+## Phase 14: NeuroAttn v1 (`28,514`p) & C++26 High-Performance Refactor
+
+### Per-Neuron Per-Loop Attention Gate (`9caad27`, `28,514`p)
+To dissolve the rigid wall between "attention layers" and "FFN layers," we let every MoE neuron dynamically decide—per input and per loop—whether to act as an **FFN neuron** or an **Attention neuron**, while retaining that role decision to shift its own `DynAct5` primitive routing (`na_ab`):
+- **60k Result (`checkpoint_chat_neuroattn_60k.npz`):** `ce_ema = 0.302` (`slow = 0.297`), **`memory = 99.1% / 91.7% EM`** (new all-time memory record!), `logic = 97.8% / 71.2% EM`, `string = 98.2% / 69.2% EM`, `know = 73.6%`, `social = 85.1%`.
+
+### Exact-Math Optimization & Modern C++26 Adoption (`d743dd3`, `2d67008`)
+- **1.45× Exact-Math Speedup (`26.65 → 18.41 ms/step`):** Eliminated redundant normalization/transposition passes and tightened AVX2/FMA micro-kernels with zero numerical drift.
+- **C++26 Modernization:** Adopted `consteval` `cmath` `StaticTables`, `[[assume]]`, deducing-`this`, `static operator()`, and `std::bit_cast` across `backend.cpp`, paired with PGO + LTO builds.
+
+---
+
+## Phase 15: NeuroAttn v2 → v3 → v3.1 → v3.2 (`54k–58.8k` Params) & The `D=32` Superposition Discovery
+
+To break past the `0%` exact-match wall on `chat_know_ood` and `chat_social_ood` under a hard `≤ 60k` parameter cap, we redesigned the MoE and neuron roles around three interacting roles (`FFN`, `Attn`, `Bridge`) and an L1-resident associative working memory:
+
+1. **NeuroAttn v2 (`a40d09f`, `54,174`p, `16.64 ms/step`):** Scaled to **`E = 24` Top-3 sparse MoE** (`M = 384` total neurons, `48` active/token), streamlined to 2-kernel dynamic attention, added rank-4 attention readout, explicit FFN/Attn trade-off, and cross-loop feedback. At 60k: **`ce_slow = 0.181`**, `know = 87.7% / 2.3% EM`, `string = 73.3%`, `social = 91.1%` (first non-zero `know` EM, but `memory` dipped to `70.8%`).
+2. **NeuroAttn v3 (`99f7d0f`, `58,728`p, `19.55 ms/step`):** Introduced the **3rd neuron role — Associative Bridge** (`FFN / Attn / Bridge` exact 3-way softmax), an L1-resident **Delta-Rule Fast-Weight STM** (`S_t = λ S_{t-1} + β (v_t - S_{t-1} k_t) k_t^T`), and a **Cartesian `Attn × FFN` MoE router** (`exp_route_w`, `exp_route_attn`, `exp_route_bind`).
+   - **60k:** `ce_slow = 0.163`, `know = 88.3% / 5.4% EM`, `memory = 75.0%`, `logic = 72.4%`, `string = 76.7%`, `social = 89.9% / 2.5% EM`.
+   - **100k:** **`ce_slow = 0.134`**, `know = 92.6% / 10.8% EM`, `logic = 77.1%`, `string = 75.8%`, `social = 90.2% / 2.5% EM`.
+3. **NeuroAttn v3.1 (`e87fc8f`, `58,824`p, `23.73 ms/step`):** Un-choked the rank-4 attention/bridge bottleneck into a **full-rank 16D per-neuron readout** (`na_u [16, D]`, `na_s [M]`, `fw_rot [16, 16]`, `na_br_s [M]`) + rank-2 global broadcast, widened Delta-Rule STM to **`8 × 16 = 128` floats**, and sharpened Tri-Role switching.
+   - **60k:** `ce_slow = 0.174`, **`know = 88.5% / 16.9% EM`** (3.1× jump in factual exact match!), `memory = 72.5%`, `logic = 65.9%`, `string = 70.0%`, `social = 91.5%`.
+   - **100k:** `ce_slow = 0.144`, **`know = 91.8% / 18.5% EM`**, `string = 74.2%`, `social = 91.8%`.
+4. **NeuroAttn v3.2 Negative Ablation & `loom_probe_sample` Telemetry (`e663fcb`, `58,734`p, `24.28 ms/step`):** Tested dynamic switching between the 16D-private and rank-4-global buses (`ce_slow = 0.194`, `know = 3.8% EM`, `logic = 57.6%`, `memory = 80.8%`), and built C-level internal state probing (`loom_probe_sample`).
+   - **Core Theoretical Insight (`D = 32` Superposition Ceiling):** SVD effective-rank telemetry proved that `s0` was already running at `~28.5 / 32` dimensions—packing **> 3 bits/parameter** of relational/factual structure into a 32-float residual wire. Adding dynamic *bandwidth* (more experts, richer activations, 6 loops) multiplied compute gain but **could not expand the 32D address space**, causing fact retrieval (`know`) and in-context copying (`memory`) to overwrite each other on the same 32-float bus.
+
+---
+
+## Phase 16: The Harvard Split-Bus Series (`v3.3 → v3.4 → v3.5`, Strictly `58,824` Params, `0` Extra)
+
+Taking direct inspiration from computer architecture (**Harvard Architecture**: separate Instruction/Compute bus vs. Data/Memory bus), we repurposed `mHC`'s existing 2-stream state `(s0, s1)` into a **64D Split-Bus** at **zero extra parameters** (`58,824` exact):
+
+1. **NeuroAttn v3.3 — Harvard Split-Bus (`1b84fdd`, `20.57 ms/step`):** Routed `s0` as the Compute/Control bus (Attention + `(1 - p_bridge) * w2`) and `s1` as the persistent Data/Memory bus (`p_bridge * w2`, cross-loop memory).
+   - **60k:** `ce_slow = 0.178`, `memory = 98.9% / 84.2% EM` (+11.7% over v3.1!), `string = 75.8%`, `logic = 67.6%`, `know = 89.5% / 8.5% EM`, `social = 92.1% / 2.5% EM`.
+   - **Address-Space Breakthrough:** Proved `[s0 || s1]` broke the 32D ceiling: **`49.65 / 64` effective rank @ L1**, **`41.22 / 64` @ L5** (`cos(s0, s1) = +0.79`, `read_s0[L5] = 0.98`).
+2. **NeuroAttn v3.4 — `8/8` `w1` Split + Orthogonal Page-Offset (`9cd3e5f`, `22.59 ms/step`):** Split `w1`'s 16 neurons 8/8 between `s0` and `s1` and added a parameter-free orthogonal page-offset residual.
+   - **60k:** **`ce_slow = 0.167`**, **`memory = 98.9% / 88.3% EM`**, **`logic = 98.0% / 76.5% EM`**, `string = 98.3% / 71.7% EM`, `know = 88.8% / 7.7% EM`, `social = 90.4%`.
+   - **Telemetry Warning:** Rank probing caught a hidden flaw—splitting `w1` 8/8 + Page-Offset compressed `s0` effective rank from `28.5 → 19.9 / 32` (`L5 64D = 31.1 / 64`).
+3. **NeuroAttn v3.5 — Cross-Bus & Loop Multiplicative Modulation (`c2a5c99`, `24.16 ms/step`):** Replaced v3.4's `8/8` split + Page-Offset with a 1-line multiplicative bus modulation feeding all 16 `w1` neurons:
+   $$x_{\text{ffn}} = x_{\text{norm}} \odot \big(1 + \tanh(\text{RMSNorm}(s_1) + \text{loop\_emb}[l])\big)$$
+   - **60k:** **`ce_slow = 0.166`**, **`memory = 99.2% / 88.3% EM`**, `logic = 71.8%`, `string = 71.7%`, `know = 89.1% / 8.5% EM`, `social = 91.4%`.
+   - **Rank Restored:** Recovered `s0` rank to `28.5 / 32` and lifted L5 `[s0 || s1]` to **`43.87 / 64`** (`cos = +0.70`).
+
+---
+
+## Phase 17: The 5-Substation Electrical-Grid Audit & Soft Bus Voltage Regulation (`v3.6`, `f00adda`)
+
+Treating the 6-loop recurrent network like an **electrical power grid** where we are pushing maximum information through a narrow pipe, we built `loom_grid_probe` in `backend.cpp` to instrument **5 physical substations** across `v3.1` and `v3.5`. The audit exposed three previously invisible failure modes:
+
+1. **Substation 3 — Expert Congestion:** `45 / 45` `"capital of X"` prompts funneled through the exact same 2 experts (`E8/E12` in v3.1, `E12/E13` in v3.5; routing entropy `1.08–1.31 / 4.52 bits`).
+2. **Substations 2 & 4 — L5 Voltage Swell & Gain Saturation:** Across loops `L0 → L5`, `||s0_out||` swelled monotonically from **`4.67 → 24.56`**, forcing Loop 5 to slam `g0_post = 1.994` (ceiling `2.0`), `||proj_mod|| = 8.30`, and `v_res(h1) = 0.95`. This drowned Loop 5 FFN (`||ffn|| = 0.81` vs `||attn|| = 4.38`) and turned `L4 → L5` **net destructive** on `social` (`+48 / -49` flips) and `memory` (`+3 / -10`).
+3. **Substations 1 & 5 — Logit-Lens Overwrite:** `37%–56%` of failed tokens were *already* rank-1 at `L3` or `L4` before being overwritten at `L5`; `65%–69%` of failed `know`/`social` tokens had the gold character in the top 3 (median rank `2.0–3.0`, logit gap `1.04–1.54`).
+
+### NeuroAttn v3.6 — Soft Bus Voltage Regulation (`f00adda`, `58,824`p, `0` Extra Params, `23.41 ms/step`)
+We inserted a smooth, differentiable L2 voltage regulator at the end of every loop on both `s0` and `s1` (`BUS_REG_VMAX = 1.5f`, ceiling `||v|| ≤ √32 · 1.5 ≈ 8.485`):
+$$y = \frac{v}{\sqrt{1 + \|v\|_2^2 / (D \cdot V_{\max}^2)}}$$
+- **Grid Stabilized:** Bus voltage flatlined across all 6 loops (`||s0_out|| = 6.10, 7.31, 6.64, 6.19, 5.91, 6.17` instead of `4.67 → 24.56`).
+- **All-Time Record 64D Address Space:** `[s0 || s1]` hit **`51.20 / 64` @ L1** and sustained **`48.85 / 64` @ L5** (`+5.0` full dimensions over v3.5!).
+- **Stopped `read_s0` Collapse:** `read_s0[L4] = 0.48`, `read_s0[L5] = 0.75` (25% direct `s1` readout into the final logits, vs `0.98` in v3.3).
+- **4.6× More Productive Final Loop:** `L4 → L5` net flips on `know` jumped from `+58 → +265`.
+- **60k Benchmark (`checkpoint_chat_neuroattn_v36_60k.npz`):** `ce_slow = 0.166`, **`know = 90.3% char / 10.0% EM`** (`CE = 0.3550`, new 60k record!), `memory = 98.5% / 79.2% EM`, `logic = 97.3% / 70.0% EM`, `string = 97.2% / 75.0% EM` (`CE = 0.1000`), `social = 91.6% / 5.0% EM`.
+
+---
+
+## Phase 18: Surgical Measurement Audit, Modular Refactor, `tools/grid_telemetry.py` & `v3.6b` (`5c185fd`)
+
+### Solving the `v3.1` vs. `v3.6` `know` EM Paradox
+Why did `v3.6` beat `v3.1` on `chat_know_ood` char accuracy (`90.3%` vs `88.5%`) and CE (`0.355` vs `0.384`), yet trail on `know` exact match (`10.0%` vs `16.9%`)? Auditing measurement quality exposed two noisy proxies (`social EM` on `n = 40` has `2.5%` quantization noise per prompt; aggregate `know CE` over `6,061` tokens is ~98% template/spelling) and isolated the true associative-recall signal: **Entity 1st-Char (`n = 130`)**:
+
+| `chat_know_ood` Slice (60k EMA) | `v3.1` (No Harvard, No Reg) | `v3.6` (Harvard + Voltage Reg) | Causal Diagnosis |
+|---|---:|---:|---|
+| **Template** (`2,761` tok) CE | `0.461` | **`0.377`** | v3.6 wins decisively on phrasing/structure |
+| **Entity Body** (`3,300` tok) CE | `0.426` | **`0.396`** | v3.6 wins on entity spelling/completion |
+| **Entity 1st-Char** (`130` tok) CE / Acc / med $p_{\text{gold}}$ | **`0.752` / `77.7%` / `0.705`** | `0.881` / `72.3%` / `0.615` | `23.1%` of v3.6 tokens sit softly in $p \in [0.2, 0.5]$ |
+
+**Exact Root Cause:** In `v3.3–v3.6`, `p_bridge` grew to `43.3%` overall (`~70%` at `L5`), so subtracting `(1 - p_bridge)` on the `w2 → s0` write starved `s0` of `w2`'s associative fact-write impulse (`L5 ||ffn_s0|| = 0.40` vs `||ffn_s1|| = 0.88`).
+
+### Modular Backend Refactor, Permanent Telemetry & `v3.6b` (`5c185fd`)
+- **Single-Source-of-Truth Inline Helpers (`backend.cpp`):** Extracted 5 `[[gnu::always_inline]]` helpers (`harvard_ffn_mod_fwd`, `harvard_w2_accum_fwd`, `harvard_w2_bwd`, `mhc_voltage_reg_fwd`, `mhc_voltage_reg_bwd`) shared across `forward_sample`, `backward_sample`, and `forward_token_cached` so future architectural edits require touching one place only.
+- **Permanent High-Signal Telemetry Suite ([`tools/grid_telemetry.py`](tools/grid_telemetry.py)):** Automates all 5 high-signal meters (exact EMA CE/EM, Template/Entity/Entity-1st-Char split, 64D `[s0 || s1]` rank & Tri-Role/STM stats, Power Flow, and `L3→L4→L5` Logit-Lens Flip Matrix) on any `.npz` checkpoint.
+- **NeuroAttn v3.6b (1-Variable Causal Test, `58,824`p, `0` extra):** Removed `(1 - p_bridge)` on `w2 → s0` so `s0` receives `100%` of `w2` (like `v3.1`) while `s1` still receives `p_bridge * w2` as its persistent Harvard Data Bus. Verified `16/16` cached-vs-full parity and 33-block FD gradcheck (`w1/w2`: `cos = +0.99999`, `ratio = 1.001`; `mhc_*`: `cos = +0.9967..+1.0000`). Chunk 1 (`0 → 20k`, `23.06 ms/step`) completed cleanly (`ce_ema = 0.403`, `memory = 68.3%`, `string = 67.5%`, `read_s0[L5] = 0.64`); Chunks 2–3 (`20k → 60k`) are currently running.
+
+

@@ -232,3 +232,42 @@ for fn in ['checkpoint_chat_3kern_150k.npz', 'checkpoint_chat_rlvr2026.npz']:
     print('Metrics:', json.loads(str(d['metrics_json'])))
 "
 ```
+
+---
+
+## 8. `exp/neuroattn-v3` Branch: PGO+LTO Build, Chunked 60k Runs & High-Signal Grid Telemetry
+
+### Profile-Guided Optimization (PGO + LTO) Build
+For fastest CPU training on `exp/neuroattn-v3` (`~20–23 ms/step` at `58,824` params):
+```bash
+# 1. Instrumented build
+g++-14 -std=c++26 -O3 -march=native -ffast-math -fopenmp -flto=auto \
+  -fprofile-generate=/tmp/loom_pgo -shared -fPIC backend.cpp -o _loom_backend.so
+
+# 2. Collect representative profile (~200 training steps)
+OMP_WAIT_POLICY=ACTIVE OMP_PROC_BIND=spread python3 train.py --chatbot --steps=200 --total=200 --eval-every=999999
+
+# 3. Profile-guided final build
+g++-14 -std=c++26 -O3 -march=native -ffast-math -fopenmp -flto=auto \
+  -fprofile-use=/tmp/loom_pgo -fprofile-correction -shared -fPIC backend.cpp -o _loom_backend.so
+```
+
+### Standard 60k Benchmark (Chunked in 3 × 20k Runs, `seed=42`)
+```bash
+OMP_WAIT_POLICY=ACTIVE OMP_PROC_BIND=spread python3 -u train.py --chatbot --steps=20000 --total=60000 --seed=42
+OMP_WAIT_POLICY=ACTIVE OMP_PROC_BIND=spread python3 -u train.py --chatbot --resume --steps=20000 --total=60000 --seed=42
+OMP_WAIT_POLICY=ACTIVE OMP_PROC_BIND=spread python3 -u train.py --chatbot --resume --steps=20000 --total=60000 --seed=42
+```
+
+### Unified High-Signal Grid Telemetry ([`tools/grid_telemetry.py`](tools/grid_telemetry.py))
+Run the permanent 5-panel diagnostic suite on any `v3.3+` checkpoint:
+```bash
+python3 tools/grid_telemetry.py checkpoint_chat.npz
+```
+This outputs five verified high-signal panels:
+1. **Exact EMA Benchmark:** Exact cross-entropy (`CE`), char accuracy, and exact match (`EM`) on all 6 OOD splits.
+2. **Surgical `chat_know_ood` Decomposition:** Splits `6,061` tokens into **Template (`2,761`)**, **Entity Body (`3,300`)**, and **Entity 1st-Char (`130`, true associative recall)** with CE, accuracy, median $p_{\text{gold}}$, and probability-bin distribution.
+3. **64D `[s0 || s1]` Harvard Address Space & Tri-Role/STM:** Effective SVD rank (`s0`, `s1`, `[s0||s1]`), $\cos(s_0, s_1)$, Tri-Role shares (`p_ffn`, `p_attn`, `p_bridge`), and Delta-Rule STM norms per loop.
+4. **Power Flow (Substation 2):** Per-loop L2 norms `||h_in||`, `||attn_d||`, `||ffn_s0||`, `||ffn_s1||`, `||s0_out||`, `||s1_out||`.
+5. **Logit-Lens `L3 → L4 → L5` & Flip Matrix (Substation 5):** Exact `+fixed / -broken` token transitions across the final two recurrent loops.
+
