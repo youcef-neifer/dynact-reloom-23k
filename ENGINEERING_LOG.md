@@ -328,4 +328,23 @@ Why did `v3.6` beat `v3.1` on `chat_know_ood` char accuracy (`90.3%` vs `88.5%`)
   - **60k Verified Result (`checkpoint_chat_neuroattn_v36b_60k.npz`):** Causal prediction confirmed on cue — **`Entity 1st-Char Acc` jumped `72.3% → 78.5%`** (beating `v3.1`'s `77.7%`!), `Entity 1st-Char CE` dropped `0.881 → 0.835` (`p_med: 0.615 → 0.669`), **`chat_know_ood` EM jumped `10.0% → 16.2%` (`21/130`)**, L5 64D rank hit a **new all-time record `49.99 / 64` (`L0 = 51.51/64`, `cos = +0.67`)**, bus voltage stayed flat (`5.36 → 6.59`), and `L4 → L5` productivity surged to **`+719 / -124` (`+595` net on `know`, `2.2×` v3.6)** and **`+212 / -3` on `memory`**.
   - **Causal Trade-Off Exposed by Power Flow:** Sending `100%` of `w2` into `s0` at every loop caused `L0/L1` FFN to flood `s0` (`||ffn_s0|| = 14.15` vs `||attn_d|| = 3.59` = `3.94×` at L0; `2.96×` at L1), overpowering early attention/induction and shifting `ce_slow = 0.175`, `memory = 67.5%`, `logic = 60.6%`, `string = 70.8%` toward `v3.1`'s operating point — cleanly proving that `w2 → s0` gating is the exact Pareto dial between early induction (`v3.6`) and associative fact-write impulse (`v3.6b`).
 
+---
+
+## Phase 19: 16-Pathway Neuron Knockout Autopsy & NeuroAttn v3.7 (`ba2b979`, `58,824`p, `0` Extra)
+
+### Auditing What Every Neuron Actually Decides (`18,398` Selection Params = `31.3%`)
+Rather than pruning the neuron's rich decision axes, we ran a **16-pathway zero-shot knockout audit** on `v3.6b` (`checkpoint_chat_neuroattn_v36b_60k.npz`) and inspected `backend.cpp` to diagnose *why* certain selectors under-delivered despite large learned weights (`na_ab` rms `0.84`, `na_gamma` rms `0.96` clamped at `2.0`):
+1. **The 2-Scalar Keyhole (`ACT_R = 2`):** `act_v` (`3,840`p) and `na_v` (`1,536`p) — `5,376` params (`9.1%` of the model) — both read 32D context through the exact same 2 floats (`act_u @ x_cond`).
+2. **Unnormalized `DynAct5` ReLU (`max(0, va) / √5`):** 5 independent unnormalized ReLUs had zero competition, letting static bias (`act_nb = +0.812 ΔCE`) dominate over input-conditional switching (`act_v = +1.194 ΔCE`, ratio `1.47×`).
+3. **Saturated `tanh * tanh` Binders (`na_gamma`, `exp_route_bind`)** and **Weak `route_bal` Expert Congestion** (`45/45` capitals funneled through 2/24 experts).
+
+### NeuroAttn v3.7 — Fix #1 (Decoupled Tri-Role) + Fix #2 (5-Way Softmax `DynAct5`, `ba2b979`)
+Built on `v3.6b` with **0 extra params** (`58,824` exact; modular `dynact5_softmax_fwd/bwd` helpers, `act_bias` neutral `0.0` init & `[-3, +3]` clamp; `na_v` decoupled onto bounded Attention + STM `(tanh(na_a16[0]), tanh(br_c[0]))`; verified `16/16` parity & exact FD gradcheck `cos = +0.9985..+0.99998`):
+- **All-Time Record Associative Recall (`checkpoint_chat_neuroattn_v37_60k.npz`, `25.07 ms/step`):**
+  - **`Entity 1st-Char` (`n=130`):** **`82.3%` Acc / `CE = 0.7029` / `p_med = 0.695`** (`+3.8%` over `v3.6b`, `+4.6%` over `v3.1`, `+10.0%` over `v3.6`!).
+  - **Massive OOD CE drops vs `v3.6b`:** `memory` CE cut nearly in half (**`0.2305 → 0.1247`**, EM `67.5% → 75.0%`), `logic` CE **`0.1418 → 0.1169`** (EM `60.6% → 64.1%`), `string` CE **`0.1285 → 0.1031`** (`98.1%` char / `70.8%` EM), `Template` CE **`0.4385 → 0.3922`**.
+  - **Power Flow Tamed Automatically:** Softmax normalization (`sum(w_p) = 1.0`) cut `L0 ||ffn_s0||` flooding by **39.4%** (`14.15 → 8.57`).
+  - **Before/After Knockout Proof:** `act_v` jumped to **`+1.345` mean `ΔCE`** (`dm = +2.052`!) while static `act_nb` dropped **4×** (`+0.812 → +0.200`), making per-neuron activation switching **4.6× more dynamic** (`act_v / act_nb: 1.47× → 6.73×`) and raising `na_router` to `+1.926` (`+30.1 / 1k` params). Meanwhile, `na_v` dipped (`+1.414 → +0.571`) on the 2-scalar Attn/STM input, and `Entity Body` spelling CE (`0.491`) remained gated by **Substation 3 Expert Congestion** — directly motivating Fix #4 (`v3.8`).
+
+
 
