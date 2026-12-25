@@ -132,8 +132,9 @@ struct Layout {
     static constexpr int mhc_post         = mhc_pre + L;              // [L, 2] block write gates into s0, s1
     static constexpr int mhc_read         = mhc_post + L * 2;         // [L] stream readout blend into h_cand
     static constexpr int harv_s0_gate     = mhc_read + L;             // [L] learned per-loop w2->s0 protection: 1 - sig(g_l)*p_bridge (+6 params)
+    static constexpr int mhc_read_w       = harv_s0_gate + L;         // [D] input-dependent per-token s0/s1 readout router (+32 params)
     // MTP-2 (Multi-Token Prediction t+1, t+2 training-only heads) [+1,024 params, 0 inference cost]
-    static constexpr int mtp1_v           = harv_s0_gate + L;         // [MTP_R, D]
+    static constexpr int mtp1_v           = mhc_read_w + D;           // [MTP_R, D]
     static constexpr int mtp1_u           = mtp1_v + MTP_R * D;       // [D, MTP_R]
     static constexpr int mtp2_v           = mtp1_u + D * MTP_R;       // [MTP_R, D]
     static constexpr int mtp2_u           = mtp2_v + MTP_R * D;       // [D, MTP_R]
@@ -1398,6 +1399,7 @@ struct Engine {
         }
         fill(Layout::mhc_read, L, 0.0f);       // 0.50 s0 + 0.50 s1 balanced Harvard readout
         fill(Layout::harv_s0_gate, L, 0.0f);   // 0.50 neutral per-loop w2->s0 protection (0=full, 1=protected)
+        fill(Layout::mhc_read_w, D, 0.0f);     // 0.0 neutral per-token Harvard readout slope (input-dependent mhc_read)
 
         // MTP-2 (training-only lookahead heads for y[t+1] and y[t+2])
         randu(Layout::mtp1_v, MTP_R * D, 1.0f / std::sqrt(static_cast<float>(D)));
@@ -2081,12 +2083,14 @@ struct Engine {
             float a_mix = fast_sigmoid(P[Layout::mhc_mix + l]);
             float g0_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 0]);
             float g1_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 1]);
-            float r_rd  = fast_sigmoid(P[Layout::mhc_read + l]);
+            const float r_bias = P[Layout::mhc_read + l];
+            const float* r_w   = P + Layout::mhc_read_w;
             __m256 vam = _mm256_set1_ps(a_mix), vom_a = _mm256_set1_ps(1.0f - a_mix);
             __m256 vg0_p = _mm256_set1_ps(g0_p), vg1_p = _mm256_set1_ps(g1_p);
-            __m256 vrd = _mm256_set1_ps(r_rd),  vom_r = _mm256_set1_ps(1.0f - r_rd);
 
             for (int t = 0; t < T; ++t) {
+                float r_rd = fast_sigmoid(r_bias + dot32(r_w, tp.x_norm[t]));
+                __m256 vrd = _mm256_set1_ps(r_rd), vom_r = _mm256_set1_ps(1.0f - r_rd);
                 mhc_voltage_reg_fwd(tp.s0_in[t], tp.s1_in[t], tp.h_mid[t], tp.h_in[t],
                                     moe_out[t], moe_d[t],
                                     vms, vam, vom_a, vg0_p, vg1_p, vrd, vom_r,
@@ -2476,21 +2480,30 @@ struct Engine {
             float a_mix = fast_sigmoid(P[Layout::mhc_mix + l]);
             float g0_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 0]);
             float g1_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 1]);
-            float r_rd  = fast_sigmoid(P[Layout::mhc_read + l]);
+            const float r_bias = P[Layout::mhc_read + l];
+            const float* r_w   = P + Layout::mhc_read_w;
+            float* g_r_w       = G + Layout::mhc_read_w;
             float dmhc_r = 0.0f, dmhc_m = 0.0f, dmhc_p0 = 0.0f, dmhc_p1 = 0.0f;
-            __m256 vrd = _mm256_set1_ps(r_rd), vom_r = _mm256_set1_ps(1.0f - r_rd);
+            alignas(32) float d_r_logit[MAX_T]{};
             __m256 vam = _mm256_set1_ps(a_mix), vom_a = _mm256_set1_ps(1.0f - a_mix);
             __m256 vg0 = _mm256_set1_ps(g0_p), vg1 = _mm256_set1_ps(g1_p);
 
             for (int t = 0; t < T; ++t) {
+                float r_rd = fast_sigmoid(r_bias + dot32(r_w, tp.x_norm[t]));
+                __m256 vrd = _mm256_set1_ps(r_rd), vom_r = _mm256_set1_ps(1.0f - r_rd);
+                float dr_tok = 0.0f;
                 mhc_voltage_reg_bwd(tp.s0_in[t], tp.s1_in[t], tp.s0_out[t], tp.s1_out[t],
                                     tp.blk_delta[t], tp.blk_delta_d[t],
                                     tp.s0_reg_inv[t], tp.s1_reg_inv[t],
                                     vrd, vom_r, vam, vom_a, vg0, vg1,
                                     w.dh_hist[l][t], w.d_moe_d[t], w.d_s0[t], w.d_s1[t],
-                                    dmhc_r, dmhc_m, dmhc_p0, dmhc_p1);
+                                    dr_tok, dmhc_m, dmhc_p0, dmhc_p1);
+                float d_rl = dr_tok * r_rd * (1.0f - r_rd);
+                d_r_logit[t] = d_rl;
+                dmhc_r += d_rl;
+                axpy32(g_r_w, tp.x_norm[t], d_rl);
             }
-            G[Layout::mhc_read + l]         += dmhc_r  * r_rd  * (1.0f - r_rd);
+            G[Layout::mhc_read + l]         += dmhc_r;
             G[Layout::mhc_mix  + l]         += dmhc_m  * a_mix * (1.0f - a_mix);
             G[Layout::mhc_post + l * 2 + 0] += dmhc_p0 * g0_p  * (1.0f - 0.5f * g0_p);
             G[Layout::mhc_post + l * 2 + 1] += dmhc_p1 * g1_p  * (1.0f - 0.5f * g1_p);
@@ -2936,6 +2949,9 @@ struct Engine {
                     axpy32(g_au_w + r * D, x_cond, dc_t[r]);
                     axpy32(w.d_x_norm[t], au_w + r * D, dc_t[r]);
                     axpy32(g_lemb, au_w + r * D, dc_t[r]);
+                }
+                if (d_r_logit[t] != 0.0f) {
+                    axpy32(w.d_x_norm[t], r_w, d_r_logit[t]);
                 }
                 alignas(32) float da16[D_EXP];
                 _mm256_storeu_ps(da16,     vda16_0);
@@ -4494,7 +4510,7 @@ struct Engine {
             float a_mix = fast_sigmoid(P[Layout::mhc_mix + l]);
             float g0_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 0]);
             float g1_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 1]);
-            float r_rd  = fast_sigmoid(P[Layout::mhc_read + l]);
+            float r_rd  = fast_sigmoid(P[Layout::mhc_read + l] + dot32(P + Layout::mhc_read_w, x_norm));
             __m256 vam = _mm256_set1_ps(a_mix), vom_a = _mm256_set1_ps(1.0f - a_mix);
             __m256 vg0_p = _mm256_set1_ps(g0_p), vg1_p = _mm256_set1_ps(g1_p);
             __m256 vrd = _mm256_set1_ps(r_rd),  vom_r = _mm256_set1_ps(1.0f - r_rd);
