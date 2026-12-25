@@ -131,8 +131,9 @@ struct Layout {
     static constexpr int mhc_pre          = mhc_mix + L;              // [L] stream read blend into block
     static constexpr int mhc_post         = mhc_pre + L;              // [L, 2] block write gates into s0, s1
     static constexpr int mhc_read         = mhc_post + L * 2;         // [L] stream readout blend into h_cand
+    static constexpr int harv_s0_gate     = mhc_read + L;             // [L] learned per-loop w2->s0 protection: 1 - sig(g_l)*p_bridge (+6 params)
     // MTP-2 (Multi-Token Prediction t+1, t+2 training-only heads) [+1,024 params, 0 inference cost]
-    static constexpr int mtp1_v           = mhc_read + L;             // [MTP_R, D]
+    static constexpr int mtp1_v           = harv_s0_gate + L;         // [MTP_R, D]
     static constexpr int mtp1_u           = mtp1_v + MTP_R * D;       // [D, MTP_R]
     static constexpr int mtp2_v           = mtp1_u + D * MTP_R;       // [MTP_R, D]
     static constexpr int mtp2_u           = mtp2_v + MTP_R * D;       // [D, MTP_R]
@@ -767,12 +768,13 @@ inline constexpr float BUS_REG_C    = 1.0f / (static_cast<float>(D) * BUS_REG_VM
 // NeuroAttn v3.6b: Full w2 -> Compute Bus s0 (100%, restoring v3.1 associative fact strength) + pb * w2 -> Data Bus s1!
 [[gnu::always_inline]] inline void harvard_w2_accum_fwd(
     const float* __restrict w2_base, const float* __restrict zg, const float* __restrict pb,
+    float harv_alpha,
     __m256& mo0, __m256& mo1, __m256& mo2, __m256& mo3,
     __m256& mo_d0, __m256& mo_d1, __m256& mo_d2, __m256& mo_d3) noexcept {
     for (int k = 0; k < D_EXP; ++k) {
         const float zg_k = zg[k];
         const float pb_k = pb[k];
-        __m256 vzgi = _mm256_set1_ps(zg_k * (1.0f - pb_k));
+        __m256 vzgi = _mm256_set1_ps(zg_k * (1.0f - harv_alpha * pb_k));
         __m256 vzgd = _mm256_set1_ps(zg_k * pb_k);
         const float* wr = w2_base + k * D;
         __m256 w0 = _mm256_loadu_ps(wr),      w1r = _mm256_loadu_ps(wr + 8);
@@ -793,7 +795,9 @@ inline constexpr float BUS_REG_C    = 1.0f / (static_cast<float>(D) * BUS_REG_VM
     __m256 dm0, __m256 dm1, __m256 dm2, __m256 dm3,
     __m256 dmd0, __m256 dmd1, __m256 dmd2, __m256 dmd3,
     const float* __restrict zg, const float* __restrict pb,
-    float* __restrict dzg_raw, float* __restrict dpb_harv) noexcept {
+    float harv_alpha,
+    float* __restrict dzg_raw, float* __restrict dpb_harv,
+    float& d_harv_alpha) noexcept {
     alignas(32) float dzgi_raw[D_EXP], dzgd_raw[D_EXP];
     for (int k = 0; k < D_EXP; k += 4) {
         dot32_4rows(w2_base + k * D, dm0,  dm1,  dm2,  dm3,  dzgi_raw + k);
@@ -802,10 +806,11 @@ inline constexpr float BUS_REG_C    = 1.0f / (static_cast<float>(D) * BUS_REG_VM
     for (int k = 0; k < D_EXP; ++k) {
         const float zg_k = zg[k];
         const float pb_k = pb[k];
-        const float om_pb = 1.0f - pb_k;
-        dzg_raw[k]  = om_pb * dzgi_raw[k] + pb_k * dzgd_raw[k];
-        dpb_harv[k] = zg_k * (dzgd_raw[k] - dzgi_raw[k]);
-        axpy32_pre(gw2_base + k * D, dm0,  dm1,  dm2,  dm3,  zg_k * om_pb);
+        const float w_s0 = 1.0f - harv_alpha * pb_k;
+        dzg_raw[k]   = w_s0 * dzgi_raw[k] + pb_k * dzgd_raw[k];
+        dpb_harv[k]  = zg_k * (dzgd_raw[k] - harv_alpha * dzgi_raw[k]);
+        d_harv_alpha -= zg_k * pb_k * dzgi_raw[k];
+        axpy32_pre(gw2_base + k * D, dm0,  dm1,  dm2,  dm3,  zg_k * w_s0);
         axpy32_pre(gw2_base + k * D, dmd0, dmd1, dmd2, dmd3, zg_k * pb_k);
     }
 }
@@ -1392,6 +1397,7 @@ struct Engine {
             params[Layout::mhc_post + l * 2 + 1] = 0.0f;   // 2*sig(0)=1.0 write to s1 (Data Bus)
         }
         fill(Layout::mhc_read, L, 0.0f);       // 0.50 s0 + 0.50 s1 balanced Harvard readout
+        fill(Layout::harv_s0_gate, L, 0.0f);   // 0.50 neutral per-loop w2->s0 protection (0=full, 1=protected)
 
         // MTP-2 (training-only lookahead heads for y[t+1] and y[t+2])
         randu(Layout::mtp1_v, MTP_R * D, 1.0f / std::sqrt(static_cast<float>(D)));
@@ -2048,7 +2054,9 @@ struct Engine {
                         if (k == 0) vbf2 = _mm256_fmadd_ps(vpbz, _mm256_loadu_ps(na_br_s + m), vbf2);
                         else        vbf3 = _mm256_fmadd_ps(vpbz, _mm256_loadu_ps(na_br_s + m), vbf3);
                     }
+                    const float harv_alpha = fast_sigmoid(P[Layout::harv_s0_gate + l]);
                     harvard_w2_accum_fwd(w2 + base * D, tp.z_gated[t] + off, tp.na_pb[t] + off,
+                                         harv_alpha,
                                          mo0, mo1, mo2, mo3, mo_d0, mo_d1, mo_d2, mo_d3);
                 }
                 tp.fb_c[t][0] = hsum256(vfb0) * inv_kact;
@@ -2632,10 +2640,14 @@ struct Engine {
                     const __m256 vg_exp = _mm256_set1_ps(g_exp);
 
                     alignas(32) float dzg_raw[D_EXP], dpb_harv[D_EXP];
+                    const float harv_alpha = fast_sigmoid(P[Layout::harv_s0_gate + l]);
+                    float d_harv_alpha = 0.0f;
                     harvard_w2_bwd(w2 + base * D, gw2 + base * D,
                                    dm0, dm1, dm2, dm3, dmd0, dmd1, dmd2, dmd3,
                                    tp.z_gated[t] + off, tp.na_pb[t] + off,
-                                   dzg_raw, dpb_harv);
+                                   harv_alpha,
+                                   dzg_raw, dpb_harv, d_harv_alpha);
+                    G[Layout::harv_s0_gate + l] += d_harv_alpha * harv_alpha * (1.0f - harv_alpha);
 
                     __m256 vdg_exp_acc = v_zero;
                     for (int k = 0; k < D_EXP; k += 8) {
@@ -3699,8 +3711,9 @@ struct Engine {
         // Expert router bias kept unconstrained; DeepSeek-V3 route_bal handles load balance
 
         for (int l = 0; l < L; ++l) {
-            params[Layout::halt_bias + l] = std::min(params[Layout::halt_bias + l], -1.2f);
-            params[Layout::mhc_mix + l]   = std::clamp(params[Layout::mhc_mix + l], -2.2f, 2.2f);
+            params[Layout::halt_bias + l]    = std::min(params[Layout::halt_bias + l], -1.2f);
+            params[Layout::mhc_mix + l]      = std::clamp(params[Layout::mhc_mix + l], -2.2f, 2.2f);
+            params[Layout::harv_s0_gate + l] = std::clamp(params[Layout::harv_s0_gate + l], -4.0f, 4.0f);
         }
 
         // Update EMA shadow weights (ramping decay from 0.90 -> 0.995) with AVX2 (~0.02 ms)
@@ -4460,7 +4473,8 @@ struct Engine {
                     if (k == 0) vbf2 = _mm256_fmadd_ps(vpbz, _mm256_loadu_ps(na_br_s_all + m), vbf2);
                     else        vbf3 = _mm256_fmadd_ps(vpbz, _mm256_loadu_ps(na_br_s_all + m), vbf3);
                 }
-                harvard_w2_accum_fwd(w2 + base * D, zg, pb_arr, mo0, mo1, mo2, mo3, mo_d0, mo_d1, mo_d2, mo_d3);
+                const float harv_alpha = fast_sigmoid(P[Layout::harv_s0_gate + l]);
+                harvard_w2_accum_fwd(w2 + base * D, zg, pb_arr, harv_alpha, mo0, mo1, mo2, mo3, mo_d0, mo_d1, mo_d2, mo_d3);
             }
             prev_fb[0] = hsum256(vfb0) * inv_kact;
             prev_fb[1] = hsum256(vfb1) * inv_kact;

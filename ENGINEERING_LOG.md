@@ -351,6 +351,21 @@ Auditing `route_bal` on `v3.7` showed `89.3%` of `know` answer-start tokens hitt
 - **60k Result (`checkpoint_chat_neuroattn_v38_60k.npz`, `22.99 ms/step`):** Clear negative ablation across every split — `ce_slow = 0.203` (vs `v3.7 = 0.181`), **`Entity 1st-Char = 70.8%` / `CE = 1.1017`** (vs `82.3% / 0.7029`), `know EM = 4.6%` (vs `13.8%`), `memory = 69.2%` (vs `75.0%`), `logic = 51.8%` (vs `64.1%`), `string = 65.8%` (vs `70.8%`).
 - **Scaling Law Proved (Marginal vs. Conditional Routing Entropy):** Although `v3.8` lifted `L2` `know` entropy (`1.03b → 2.19b`) and eliminated mean-drift, **Expert 18 STILL took `50.0%` of `know` answer-start tokens across `L1–L4`** while the `5×` hotter `bal_lr` churned expert boundaries during steps `0–40k`. Because batch-level `route_bal` only constrains **marginal** entropy $H(E)$ across all 6 mixed domains, it is mathematically blind to **conditional** intra-domain congestion $H(E \mid \text{domain})$. Reverted `route_bal` to `v3.7`'s stable `±0.002 / ±1.5` rule (`08fff00`, keeping the `lr_adam > 0` eval guard).
 
+---
+
+## Phase 20: Substation 0 Attention Pointer Forensics & NeuroAttn v3.9 Double-Attenuation Discovery (`09451c3`, `1411d45`)
+
+### Building Substation 0 (`loom_attn_probe` + Panel [7]) & Substation 3 (`Panel [5]`)
+- **Substation 3 (`3763560`):** Measuring the exact **Entity 1st-Char** lookup token (`mi[sp]`) rather than the template opener (`"The ..."`) proved that `v3.7` already self-organized the optimal MoE regime — sharding facts across `19–22 / 23` experts (`H(E | ent1) = 3.59–3.74b`, `H(E2|E1) = 3.54b`) while focusing `logic` (`3.16–3.56b`) and `memory` (`3.34–3.92b`) on specialist experts.
+- **Substation 0 (`09451c3`):** Added read-only `loom_attn_probe` dumping exact causal attention maps `[L,H,T,T]` and post-Attention pre-FFN `h_mid[L,T,D]`. On `v3.7`'s failed copy tokens, **`74.4%–81.0%`** were sharp-but-misaligned Attention pointers (`max_a = 0.440, ent = 1.85b` pointing 1 character off) and **`19.0%–25.6%`** were pure `L5` FFN overwrites (`h_mid[L5]` right, `h_out[L5]` wrong).
+
+### NeuroAttn v3.9 (`1411d45`, `58,824`p, `0` Extra): Softmax `DynAct5` + Protected `(1 - p_bridge) w2 → s0`
+Completing the 2×2 factorial (`ReLU vs. Softmax DynAct5` × `Protected vs. Full w2 → s0`):
+- **All-Time Algorithmic Records (`checkpoint_chat_neuroattn_v39_60k.npz`, `25.91 ms/step`):** `ce_slow = 0.167`, **`memory = 84.2%` (`CE = 0.0686`)**, **`logic = 75.9%` (`CE = 0.0971`, first ever `< 0.10`!)**, **`string = 76.7%` (`CE = 0.0785`, `78.3%` @ 40k!)**, `L5 64D = 49.95/64` (`cos = +0.63`).
+- **Substation 0 Proof:** Total copy failures were **cut in half** (`memory: 58→29`, `string: 69→33`, `logic: 39→23`) and **`L5_FFN_OVERWRITE` dropped to `0.0%`** (`0/29` memory, `1/33` string, `0/23` logic).
+- **Double-Attenuation Discovery on `know` & `social`:** Combining Softmax `DynAct5` (`sum(w_p) = 1.0`) *and* `(1 - p_bridge) w2 → s0` (`p_bridge = 52–53%` at `L2–L5`) double-attenuated `w2 → s0` (`||ffn_s0||[L5] = 0.46`, `L1` spiked to `18.24`), turning `s0` into a pure copy pipe that starved weight-generated text (`know EM = 0.8%`, `Template CE = 0.526`, `Entity 1st-Char = 66.2%`, garbled autoregressive `know`/`social`). This directly motivates **`v3.10`**: a learned per-loop `harv_s0_gate[L]` (`+6` params, `58,830` total).
+
+
 
 
 
