@@ -4988,4 +4988,41 @@ void loom_grid_probe(void* h, const int32_t* x_ids, int T, int use_ema,
     }
 }
 
+void loom_attn_probe(void* h, const int32_t* x_ids, int T, int use_ema,
+                     float* out_aw,      // [L, H, T, T] blended causal attention weights
+                     float* out_h_mid,   // [L, T, D]    post-Attention, pre-FFN state
+                     float* out_h_out)   // [L, T, D]    post-FFN loop output tp.h_out_l
+{
+    auto* e = static_cast<loom::Engine*>(h);
+    if (T <= 0 || T > loom::MAX_T) return;
+    const float* P = use_ema ? e->ema_params.data() : e->params.data();
+    auto& w = e->ws[0];
+    std::memset(w.exp_cnt, 0, sizeof(w.exp_cnt));
+    float l1 = 0.0f, af = 0.0f, depth = 0.0f;
+    e->forward_sample(x_ids, T, w, l1, af, depth, P, nullptr);
+    for (int l = 0; l < loom::L; ++l) {
+        const auto& tp = w.tape[l];
+        if (out_aw) {
+            for (int hh = 0; hh < loom::H; ++hh) {
+                for (int i = 0; i < T; ++i) {
+                    float w_mc = tp.dyn_w_mc[hh][i];
+                    float w_sm = 1.0f - w_mc;
+                    float inv_mc = 1.0f / (tp.mc_sum[hh][i] + 1e-8f);
+                    const float* psm = w.attn_psm(l, hh, i, T);
+                    const float* rmc = w.attn_rmc(l, hh, i, T);
+                    float* dst = out_aw + ((l * loom::H + hh) * T + i) * T;
+                    for (int j = 0; j <= i; ++j) dst[j] = w_sm * psm[j] + (w_mc * inv_mc) * rmc[j];
+                    for (int j = i + 1; j < T; ++j) dst[j] = 0.0f;
+                }
+            }
+        }
+        if (out_h_mid) {
+            for (int t = 0; t < T; ++t) std::memcpy(out_h_mid + (l * T + t) * loom::D, tp.h_mid[t], sizeof(float) * loom::D);
+        }
+        if (out_h_out) {
+            for (int t = 0; t < T; ++t) std::memcpy(out_h_out + (l * T + t) * loom::D, tp.h_out_l[t], sizeof(float) * loom::D);
+        }
+    }
+}
+
 } // extern "C"

@@ -320,6 +320,76 @@ def main():
             print(f"  {label:24s} | dk={d[0]:+.4f} dm={d[1]:+.4f} dl={d[2]:+.4f} ds={d[3]:+.4f} | mean={sum(d)/4:+.4f}")
         P_ptr[:] = P_ema
 
+    # 7. Substation 0: Attention Pointer Telemetry & Post-Attn vs Post-FFN Overwrite Forensics
+    if hasattr(lib, "loom_attn_probe"):
+        lib.loom_attn_probe.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+        ]
+        H_ATTN = 2
+        print("\n[7] SUBSTATION 0: ATTENTION POINTER & POST-ATTN vs POST-FFN FORENSICS (Copy Tokens)")
+        for tname, max_n in [("chat_memory_ood", 120), ("chat_string_ood", 120), ("chat_logic_ood", 100)]:
+            x_arr, y_arr, m_arr, _ = ds.eval_splits[tname]
+            pass_src, fail_src = [], []
+            pass_max, fail_max = [], []
+            pass_ent, fail_ent = [], []
+            n_fail = 0; fail_mid5_ok = 0; fail_mid4_ok = 0; fail_attn_wrong = 0
+            n_pass = 0; pass_mid5_ok = 0
+            for i in range(min(len(x_arr), max_n)):
+                rx, ry, rm = x_arr[i], y_arr[i], m_arr[i]
+                te = len(rx)
+                while te > 1 and rx[te - 1] == 0:
+                    te -= 1
+                mi = np.where(rm[:te] > 0)[0]
+                if len(mi) == 0:
+                    continue
+                p_ans = int(mi[0])
+                xc = np.ascontiguousarray(rx[:te], dtype=np.int32)
+                aw = np.empty((L, H_ATTN, te, te), dtype=np.float32)
+                hm = np.empty((L, te, D), dtype=np.float32)
+                ho = np.empty((L, te, D), dtype=np.float32)
+                lib.loom_attn_probe(
+                    eng.ptr, xc.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), te, 1,
+                    aw.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    hm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    ho.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                )
+                pred_out = np.argmax(rmsnorm_np(ho[5, mi], norm_f) @ tok_emb.T, axis=-1)
+                pred_mid5 = np.argmax(rmsnorm_np(hm[5, mi], norm_f) @ tok_emb.T, axis=-1)
+                pred_mid4 = np.argmax(rmsnorm_np(hm[4, mi], norm_f) @ tok_emb.T, axis=-1)
+                prefix = rx[:p_ans]
+                for k_i, t_pos in enumerate(mi):
+                    yt = int(ry[t_pos])
+                    src_idx = np.where(prefix == yt)[0]
+                    if len(src_idx) == 0:
+                        continue  # not a copy-from-prompt token
+                    # Inspect L5 copy head (best of H0/H1 on source-char mass)
+                    m_h0 = float(aw[5, 0, t_pos, src_idx].sum())
+                    m_h1 = float(aw[5, 1, t_pos, src_idx].sum())
+                    best_h = 0 if m_h0 >= m_h1 else 1
+                    row_a = aw[5, best_h, t_pos, :t_pos + 1]
+                    src_m = max(m_h0, m_h1)
+                    mx_a = float(row_a.max())
+                    p_pos = row_a[row_a > 1e-9]
+                    ent_a = float(-np.sum(p_pos * np.log2(p_pos)))
+                    if int(pred_out[k_i]) == yt:
+                        n_pass += 1
+                        if int(pred_mid5[k_i]) == yt:
+                            pass_mid5_ok += 1
+                        pass_src.append(src_m); pass_max.append(mx_a); pass_ent.append(ent_a)
+                    else:
+                        n_fail += 1
+                        if int(pred_mid5[k_i]) == yt:
+                            fail_mid5_ok += 1
+                        else:
+                            fail_attn_wrong += 1
+                        if int(pred_mid4[k_i]) == yt:
+                            fail_mid4_ok += 1
+                        fail_src.append(src_m); fail_max.append(mx_a); fail_ent.append(ent_a)
+            if n_fail > 0 and n_pass > 0:
+                print(f"  {tname:15s} | PASS(n={n_pass:4d}): src_mass={np.mean(pass_src):.3f} max_a={np.mean(pass_max):.3f} ent={np.mean(pass_ent):.2f}b (mid5_ok={100*pass_mid5_ok/n_pass:4.1f}%)")
+                print(f"                  | FAIL(n={n_fail:4d}): src_mass={np.mean(fail_src):.3f} max_a={np.mean(fail_max):.3f} ent={np.mean(fail_ent):.2f}b | Attn_WRONG={fail_attn_wrong}/{n_fail} ({100*fail_attn_wrong/n_fail:4.1f}%) | L5_FFN_OVERWRITE={fail_mid5_ok}/{n_fail} ({100*fail_mid5_ok/n_fail:4.1f}%) | L4_mid_ok={fail_mid4_ok}/{n_fail}")
+
 
 def _build_layout():
     N_ATTN, H, DH, D_EXP, P_ACT, ACT_R, NA_R, NA_R_LOW, NA_ROLES, FW_R, QKV_R, MTP_R, MAX_T = 2, 2, 16, 16, 5, 2, 4, 2, 2, 8, 2, 8, 128
