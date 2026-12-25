@@ -887,6 +887,8 @@ struct LoopTape {
     float s1_inv[MAX_T];
     alignas(32) float s0_out[MAX_T][D];
     alignas(32) float s1_out[MAX_T][D];
+    float s0_reg_inv[MAX_T];
+    float s1_reg_inv[MAX_T];
     alignas(32) float blk_delta[MAX_T][D];
     alignas(32) float blk_delta_d[MAX_T][D];
     alignas(32) float h_cand[MAX_T][D];
@@ -1927,7 +1929,8 @@ struct Engine {
                 _mm256_storeu_ps(moe_d[t] + 24,   mo_d3);
             }
 
-            // Harvard Split-Bus mHC (n=2 Birkhoff doubly-stochastic): s0 gets Compute/Attn+FFN delta, s1 gets Bridge/STM delta!
+            // NeuroAttn v3.6: Harvard Split-Bus mHC + Soft Bus Voltage Regulation (smooth L2 cap at RMS=1.5, 0 extra params!)
+            constexpr float BUS_REG_C = 1.0f / (static_cast<float>(D) * 1.5f * 1.5f);
             float a_mix = fast_sigmoid(P[Layout::mhc_mix + l]);
             float g0_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 0]);
             float g1_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 1]);
@@ -1937,6 +1940,7 @@ struct Engine {
             __m256 vrd = _mm256_set1_ps(r_rd),  vom_r = _mm256_set1_ps(1.0f - r_rd);
 
             for (int t = 0; t < T; ++t) {
+                alignas(32) float s0_raw[D], s1_raw[D];
                 for (int i = 0; i < D; i += 8) {
                     __m256 h_out_blk = _mm256_fmadd_ps(vms, _mm256_loadu_ps(moe_out[t] + i), _mm256_loadu_ps(tp.h_mid[t] + i));
                     __m256 delta_i = _mm256_sub_ps(h_out_blk, _mm256_loadu_ps(tp.h_in[t] + i));
@@ -1947,8 +1951,17 @@ struct Engine {
                     __m256 s1v = _mm256_loadu_ps(tp.s1_in[t] + i);
                     __m256 s0m = _mm256_fmadd_ps(vom_a, s0v, _mm256_mul_ps(vam, s1v));
                     __m256 s1m = _mm256_fmadd_ps(vam, s0v, _mm256_mul_ps(vom_a, s1v));
-                    __m256 s0n = _mm256_fmadd_ps(vg0_p, delta_i, s0m);
-                    __m256 s1n = _mm256_fmadd_ps(vg1_p, delta_d, s1m);
+                    _mm256_storeu_ps(s0_raw + i, _mm256_fmadd_ps(vg0_p, delta_i, s0m));
+                    _mm256_storeu_ps(s1_raw + i, _mm256_fmadd_ps(vg1_p, delta_d, s1m));
+                }
+                float inv0 = 1.0f / std::sqrt(1.0f + BUS_REG_C * dot32(s0_raw, s0_raw));
+                float inv1 = 1.0f / std::sqrt(1.0f + BUS_REG_C * dot32(s1_raw, s1_raw));
+                tp.s0_reg_inv[t] = inv0;
+                tp.s1_reg_inv[t] = inv1;
+                __m256 vi0 = _mm256_set1_ps(inv0), vi1 = _mm256_set1_ps(inv1);
+                for (int i = 0; i < D; i += 8) {
+                    __m256 s0n = _mm256_mul_ps(_mm256_loadu_ps(s0_raw + i), vi0);
+                    __m256 s1n = _mm256_mul_ps(_mm256_loadu_ps(s1_raw + i), vi1);
                     _mm256_storeu_ps(tp.s0_out[t] + i, s0n);
                     _mm256_storeu_ps(tp.s1_out[t] + i, s1n);
                     _mm256_storeu_ps(s0[t] + i, s0n);
@@ -2332,7 +2345,8 @@ struct Engine {
                 }
             }
 
-            // ---- mHC (n=2) Readout, Doubly-Stochastic Mix & Post-Write Backward ----
+            // ---- mHC (n=2) Readout, Soft Bus Voltage Regulator, Doubly-Stochastic Mix & Post-Write Backward ----
+            constexpr float BUS_REG_C = 1.0f / (static_cast<float>(D) * 1.5f * 1.5f);
             float a_mix = fast_sigmoid(P[Layout::mhc_mix + l]);
             float g0_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 0]);
             float g1_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 1]);
@@ -2343,14 +2357,25 @@ struct Engine {
             __m256 vg0 = _mm256_set1_ps(g0_p), vg1 = _mm256_set1_ps(g1_p);
 
             for (int t = 0; t < T; ++t) {
-                alignas(32) float ds0_n[D], ds1_n[D];
+                alignas(32) float ds0_out[D], ds1_out[D], ds0_n[D], ds1_n[D];
                 for (int i = 0; i < D; i += 8) {
                     __m256 dhc = _mm256_loadu_ps(w.dh_hist[l][t] + i);
-                    _mm256_storeu_ps(ds0_n + i, _mm256_fmadd_ps(vrd,   dhc, _mm256_loadu_ps(w.d_s0[t] + i)));
-                    _mm256_storeu_ps(ds1_n + i, _mm256_fmadd_ps(vom_r, dhc, _mm256_loadu_ps(w.d_s1[t] + i)));
+                    _mm256_storeu_ps(ds0_out + i, _mm256_fmadd_ps(vrd,   dhc, _mm256_loadu_ps(w.d_s0[t] + i)));
+                    _mm256_storeu_ps(ds1_out + i, _mm256_fmadd_ps(vom_r, dhc, _mm256_loadu_ps(w.d_s1[t] + i)));
                 }
                 for (int i = 0; i < D; ++i) {
-                    dmhc_r  += w.dh_hist[l][t][i] * (tp.s0_out[t][i] - tp.s1_out[t][i]);
+                    dmhc_r += w.dh_hist[l][t][i] * (tp.s0_out[t][i] - tp.s1_out[t][i]);
+                }
+                // Exact voltage regulator backward: dv = inv * (dy - c * (dy . y) * y)
+                float c0 = BUS_REG_C * dot32(ds0_out, tp.s0_out[t]);
+                float c1 = BUS_REG_C * dot32(ds1_out, tp.s1_out[t]);
+                __m256 vc0 = _mm256_set1_ps(c0), vi0 = _mm256_set1_ps(tp.s0_reg_inv[t]);
+                __m256 vc1 = _mm256_set1_ps(c1), vi1 = _mm256_set1_ps(tp.s1_reg_inv[t]);
+                for (int i = 0; i < D; i += 8) {
+                    _mm256_storeu_ps(ds0_n + i, _mm256_mul_ps(vi0, _mm256_fnmadd_ps(vc0, _mm256_loadu_ps(tp.s0_out[t] + i), _mm256_loadu_ps(ds0_out + i))));
+                    _mm256_storeu_ps(ds1_n + i, _mm256_mul_ps(vi1, _mm256_fnmadd_ps(vc1, _mm256_loadu_ps(tp.s1_out[t] + i), _mm256_loadu_ps(ds1_out + i))));
+                }
+                for (int i = 0; i < D; ++i) {
                     dmhc_m  += (ds0_n[i] - ds1_n[i]) * (tp.s1_in[t][i] - tp.s0_in[t][i]);
                     dmhc_p0 += ds0_n[i] * tp.blk_delta[t][i];
                     dmhc_p1 += ds1_n[i] * tp.blk_delta_d[t][i];
@@ -4393,6 +4418,7 @@ struct Engine {
             prev_fb_br[2] = hsum256(vbf2) * inv_kact;
             prev_fb_br[3] = hsum256(vbf3) * inv_kact;
 
+            constexpr float BUS_REG_C = 1.0f / (static_cast<float>(D) * 1.5f * 1.5f);
             __m256 vms = _mm256_set1_ps(RES_SCALE * INV_SQRT_E);
             float a_mix = fast_sigmoid(P[Layout::mhc_mix + l]);
             float g0_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 0]);
@@ -4401,7 +4427,7 @@ struct Engine {
             __m256 vam = _mm256_set1_ps(a_mix), vom_a = _mm256_set1_ps(1.0f - a_mix);
             __m256 vg0_p = _mm256_set1_ps(g0_p), vg1_p = _mm256_set1_ps(g1_p);
             __m256 vrd = _mm256_set1_ps(r_rd),  vom_r = _mm256_set1_ps(1.0f - r_rd);
-            alignas(32) float h_cand[D];
+            alignas(32) float h_cand[D], s0_raw[D], s1_raw[D];
             __m256 mo[4]   = {mo0,   mo1,   mo2,   mo3};
             __m256 mo_d[4] = {mo_d0, mo_d1, mo_d2, mo_d3};
             for (int c = 0; c < 4; ++c) {
@@ -4412,8 +4438,15 @@ struct Engine {
                 __m256 s0v = _mm256_loadu_ps(s0 + i), s1v = _mm256_loadu_ps(s1 + i);
                 __m256 s0m = _mm256_fmadd_ps(vom_a, s0v, _mm256_mul_ps(vam, s1v));
                 __m256 s1m = _mm256_fmadd_ps(vam, s0v, _mm256_mul_ps(vom_a, s1v));
-                __m256 s0n = _mm256_fmadd_ps(vg0_p, delta_i, s0m);
-                __m256 s1n = _mm256_fmadd_ps(vg1_p, delta_d, s1m);
+                _mm256_storeu_ps(s0_raw + i, _mm256_fmadd_ps(vg0_p, delta_i, s0m));
+                _mm256_storeu_ps(s1_raw + i, _mm256_fmadd_ps(vg1_p, delta_d, s1m));
+            }
+            float inv0 = 1.0f / std::sqrt(1.0f + BUS_REG_C * dot32(s0_raw, s0_raw));
+            float inv1 = 1.0f / std::sqrt(1.0f + BUS_REG_C * dot32(s1_raw, s1_raw));
+            __m256 vi0 = _mm256_set1_ps(inv0), vi1 = _mm256_set1_ps(inv1);
+            for (int i = 0; i < D; i += 8) {
+                __m256 s0n = _mm256_mul_ps(_mm256_loadu_ps(s0_raw + i), vi0);
+                __m256 s1n = _mm256_mul_ps(_mm256_loadu_ps(s1_raw + i), vi1);
                 _mm256_storeu_ps(s0 + i, s0n);
                 _mm256_storeu_ps(s1 + i, s1n);
                 _mm256_storeu_ps(h_cand + i, _mm256_fmadd_ps(vrd, s0n, _mm256_mul_ps(vom_r, s1n)));
@@ -4854,6 +4887,68 @@ void loom_probe_sample(void* h, const int32_t* x_ids, int T, int use_ema,
         }
         if (out_exp) {
             for (int ex = 0; ex < loom::E; ++ex) out_exp[l * loom::E + ex] = w.exp_cnt[l][ex];
+        }
+    }
+}
+
+void loom_grid_probe(void* h, const int32_t* x_ids, int T, int use_ema,
+                     float* out_h_loop,   // [L, T, D] tp.h_out_l
+                     float* out_h_final,  // [T, D]    w.h_final
+                     float* out_power,    // [L, 7]: ||h_in||, ||attn_d||, ||ffn_s0||, ||ffn_s1||, ||in_gate*x0||, ||s0_out||, ||s1_out||
+                     float* out_wexit,    // [L]       mean w_exit
+                     float* out_mixw,     // [L, L]    tp.mix_w
+                     int32_t* out_top_e)  // [L, T, K_TOP]
+{
+    auto* e = static_cast<loom::Engine*>(h);
+    if (T <= 0 || T > loom::MAX_T) return;
+    const float* P = use_ema ? e->ema_params.data() : e->params.data();
+    auto& w = e->ws[0];
+    std::memset(w.exp_cnt, 0, sizeof(w.exp_cnt));
+    float l1 = 0.0f, af = 0.0f, depth = 0.0f;
+    e->forward_sample(x_ids, T, w, l1, af, depth, P, nullptr);
+    if (out_h_final) {
+        for (int t = 0; t < T; ++t) std::memcpy(out_h_final + t * loom::D, w.h_final[t], sizeof(float) * loom::D);
+    }
+    auto l2 = [](const float* v) {
+        float s = 0.0f;
+        for (int i = 0; i < loom::D; ++i) s += v[i] * v[i];
+        return std::sqrt(s + 1e-12f);
+    };
+    for (int l = 0; l < loom::L; ++l) {
+        const auto& tp = w.tape[l];
+        double p_hin = 0, p_attn = 0, p_ffn0 = 0, p_ffn1 = 0, p_ig = 0, p_s0 = 0, p_s1 = 0, we_s = 0;
+        float ig = std::abs(P[loom::Layout::in_gate + l]);
+        for (int t = 0; t < T; ++t) {
+            if (out_h_loop) std::memcpy(out_h_loop + (l * T + t) * loom::D, tp.h_out_l[t], sizeof(float) * loom::D);
+            if (out_top_e) {
+                for (int s = 0; s < loom::K_TOP; ++s) out_top_e[(l * T + t) * loom::K_TOP + s] = tp.top_idx[t][s];
+            }
+            float attn_d[loom::D], ffn0_d[loom::D];
+            for (int i = 0; i < loom::D; ++i) {
+                attn_d[i] = tp.h_mid[t][i] - tp.h_in[t][i];
+                ffn0_d[i] = tp.blk_delta[t][i] - attn_d[i];
+            }
+            p_hin  += l2(tp.h_in[t]);
+            p_attn += l2(attn_d);
+            p_ffn0 += l2(ffn0_d);
+            p_ffn1 += l2(tp.blk_delta_d[t]);
+            p_ig   += ig * l2(w.x0[t]);
+            p_s0   += l2(tp.s0_out[t]);
+            p_s1   += l2(tp.s1_out[t]);
+            we_s   += tp.w_exit[t];
+        }
+        if (out_power) {
+            out_power[l * 7 + 0] = static_cast<float>(p_hin  / T);
+            out_power[l * 7 + 1] = static_cast<float>(p_attn / T);
+            out_power[l * 7 + 2] = static_cast<float>(p_ffn0 / T);
+            out_power[l * 7 + 3] = static_cast<float>(p_ffn1 / T);
+            out_power[l * 7 + 4] = static_cast<float>(p_ig   / T);
+            out_power[l * 7 + 5] = static_cast<float>(p_s0   / T);
+            out_power[l * 7 + 6] = static_cast<float>(p_s1   / T);
+        }
+        if (out_wexit) out_wexit[l] = static_cast<float>(we_s / T);
+        if (out_mixw) {
+            for (int j = 0; j < loom::L; ++j) out_mixw[l * loom::L + j] = (j <= l) ? tp.mix_w[j] : 0.0f;
         }
     }
 }
