@@ -346,5 +346,11 @@ Built on `v3.6b` with **0 extra params** (`58,824` exact; modular `dynact5_softm
   - **Power Flow Tamed Automatically:** Softmax normalization (`sum(w_p) = 1.0`) cut `L0 ||ffn_s0||` flooding by **39.4%** (`14.15 → 8.57`).
   - **Before/After Knockout Proof:** `act_v` jumped to **`+1.345` mean `ΔCE`** (`dm = +2.052`!) while static `act_nb` dropped **4×** (`+0.812 → +0.200`), making per-neuron activation switching **4.6× more dynamic** (`act_v / act_nb: 1.47× → 6.73×`) and raising `na_router` to `+1.926` (`+30.1 / 1k` params). Meanwhile, `na_v` dipped (`+1.414 → +0.571`) on the 2-scalar Attn/STM input, and `Entity Body` spelling CE (`0.491`) remained gated by **Substation 3 Expert Congestion** — directly motivating Fix #4 (`v3.8`).
 
+### NeuroAttn v3.8 — Negative Ablation: Aggressive Global `route_bal` (`527ddeb`, Reverted in `08fff00`)
+Auditing `route_bal` on `v3.7` showed `89.3%` of `know` answer-start tokens hitting 2 experts at `L0` and `99.6%` hitting `E18/E12` at `L2` (`ent = 1.03/4.52b`), while the fixed-sign `±0.002` bias drifted to `+1.0` and hit `±1.5`. We tested **Fix #4 (`v3.8`)**: proportional overload `(cnt - avg)/avg`, zero-centered every step, LR-coupled (`bal_lr = 2.0 * lr_adam`, `~5×` stronger at peak), clamped to `±3.5` (`0` extra params):
+- **60k Result (`checkpoint_chat_neuroattn_v38_60k.npz`, `22.99 ms/step`):** Clear negative ablation across every split — `ce_slow = 0.203` (vs `v3.7 = 0.181`), **`Entity 1st-Char = 70.8%` / `CE = 1.1017`** (vs `82.3% / 0.7029`), `know EM = 4.6%` (vs `13.8%`), `memory = 69.2%` (vs `75.0%`), `logic = 51.8%` (vs `64.1%`), `string = 65.8%` (vs `70.8%`).
+- **Scaling Law Proved (Marginal vs. Conditional Routing Entropy):** Although `v3.8` lifted `L2` `know` entropy (`1.03b → 2.19b`) and eliminated mean-drift, **Expert 18 STILL took `50.0%` of `know` answer-start tokens across `L1–L4`** while the `5×` hotter `bal_lr` churned expert boundaries during steps `0–40k`. Because batch-level `route_bal` only constrains **marginal** entropy $H(E)$ across all 6 mixed domains, it is mathematically blind to **conditional** intra-domain congestion $H(E \mid \text{domain})$. Reverted `route_bal` to `v3.7`'s stable `±0.002 / ±1.5` rule (`08fff00`, keeping the `lr_adam > 0` eval guard).
+
+
 
 
