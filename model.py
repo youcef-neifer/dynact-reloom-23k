@@ -105,7 +105,7 @@ class LoomEngine:
         ]
         L.loom_generate.restype = ctypes.c_int
 
-        for fn in ("loom_params_ptr", "loom_ema_ptr", "loom_grok_ptr", "loom_opt_m_ptr", "loom_opt_v_ptr"):
+        for fn in ("loom_params_ptr", "loom_ema_ptr", "loom_grok_ptr", "loom_opt_m_ptr", "loom_opt_v_ptr", "loom_route_bal_ptr"):
             getattr(L, fn).argtypes = [ctypes.c_void_p]
             getattr(L, fn).restype = c_f_p
         L.loom_get_step.argtypes = [ctypes.c_void_p]
@@ -273,8 +273,12 @@ class LoomEngine:
         ptr = ptr_fn(self.ptr)
         return np.ctypeslib.as_array(ptr, shape=(self.n_params,))
 
+    def _route_bal_view(self) -> np.ndarray:
+        ptr = self.lib.loom_route_bal_ptr(self.ptr)
+        return np.ctypeslib.as_array(ptr, shape=(6 * 24,))
+
     def save_checkpoint(self, path: str, metrics: Dict = None):
-        """Self-contained checkpoint: ALL params + EMA shadow params + OrthoGrok state + config + vocab + metrics."""
+        """Self-contained checkpoint: ALL params + EMA shadow params + OrthoGrok state + route_bal + config + vocab + metrics."""
         np.savez(
             path,
             params=self._view(self.lib.loom_params_ptr).copy(),
@@ -282,6 +286,7 @@ class LoomEngine:
             grok_ema=self._view(self.lib.loom_grok_ptr).copy(),
             opt_m=self._view(self.lib.loom_opt_m_ptr).copy(),
             opt_v=self._view(self.lib.loom_opt_v_ptr).copy(),
+            route_bal=self._route_bal_view().copy(),
             step=np.int64(self.lib.loom_get_step(self.ptr)),
             lambda_l1=np.float32(self.lib.loom_get_lam(self.ptr)),
             config_json=np.array(json.dumps(self.CONFIG)),
@@ -299,6 +304,10 @@ class LoomEngine:
         self._view(self.lib.loom_grok_ptr)[:] = data["grok_ema"]
         self._view(self.lib.loom_opt_m_ptr)[:] = data["opt_m"]
         self._view(self.lib.loom_opt_v_ptr)[:] = data["opt_v"]
+        if "route_bal" in data:
+            self._route_bal_view()[:] = data["route_bal"]
+        else:
+            self._route_bal_view()[:] = 0.0
         step = int(data["step"])
         lam = float(data["lambda_l1"])
         self.lib.loom_set_state(self.ptr, step, lam)
