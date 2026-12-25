@@ -749,6 +749,139 @@ inline float dot16(const float* __restrict a, const float* __restrict b) noexcep
     return hsum256(s);
 }
 
+// ---------------- Modular Harvard Split-Bus & Voltage-Regulated mHC Helpers ----------------
+// Single source of truth shared by forward_sample, backward_sample, and forward_token_cached!
+inline constexpr float BUS_REG_VMAX = 1.5f;
+inline constexpr float BUS_REG_C    = 1.0f / (static_cast<float>(D) * BUS_REG_VMAX * BUS_REG_VMAX);
+
+[[gnu::always_inline]] inline void harvard_ffn_mod_fwd(
+    const float* __restrict x_norm, __m256 xm0, __m256 xm1, __m256 xm2, __m256 xm3,
+    __m256& xf0, __m256& xf1, __m256& xf2, __m256& xf3) noexcept {
+    const __m256 v_one = _mm256_set1_ps(1.0f);
+    xf0 = _mm256_mul_ps(_mm256_loadu_ps(x_norm),      _mm256_add_ps(v_one, fast_tanh_from_sig8(fast_sigmoid8(xm0))));
+    xf1 = _mm256_mul_ps(_mm256_loadu_ps(x_norm + 8),  _mm256_add_ps(v_one, fast_tanh_from_sig8(fast_sigmoid8(xm1))));
+    xf2 = _mm256_mul_ps(_mm256_loadu_ps(x_norm + 16), _mm256_add_ps(v_one, fast_tanh_from_sig8(fast_sigmoid8(xm2))));
+    xf3 = _mm256_mul_ps(_mm256_loadu_ps(x_norm + 24), _mm256_add_ps(v_one, fast_tanh_from_sig8(fast_sigmoid8(xm3))));
+}
+
+// NeuroAttn v3.6b: Full w2 -> Compute Bus s0 (100%, restoring v3.1 associative fact strength) + pb * w2 -> Data Bus s1!
+[[gnu::always_inline]] inline void harvard_w2_accum_fwd(
+    const float* __restrict w2_base, const float* __restrict zg, const float* __restrict pb,
+    __m256& mo0, __m256& mo1, __m256& mo2, __m256& mo3,
+    __m256& mo_d0, __m256& mo_d1, __m256& mo_d2, __m256& mo_d3) noexcept {
+    for (int k = 0; k < D_EXP; ++k) {
+        const float zg_k = zg[k];
+        const float pb_k = pb[k];
+        __m256 vzgi = _mm256_set1_ps(zg_k);
+        __m256 vzgd = _mm256_set1_ps(zg_k * pb_k);
+        const float* wr = w2_base + k * D;
+        __m256 w0 = _mm256_loadu_ps(wr),      w1r = _mm256_loadu_ps(wr + 8);
+        __m256 w2r = _mm256_loadu_ps(wr + 16), w3r = _mm256_loadu_ps(wr + 24);
+        mo0   = _mm256_fmadd_ps(vzgi, w0,  mo0);
+        mo1   = _mm256_fmadd_ps(vzgi, w1r, mo1);
+        mo2   = _mm256_fmadd_ps(vzgi, w2r, mo2);
+        mo3   = _mm256_fmadd_ps(vzgi, w3r, mo3);
+        mo_d0 = _mm256_fmadd_ps(vzgd, w0,  mo_d0);
+        mo_d1 = _mm256_fmadd_ps(vzgd, w1r, mo_d1);
+        mo_d2 = _mm256_fmadd_ps(vzgd, w2r, mo_d2);
+        mo_d3 = _mm256_fmadd_ps(vzgd, w3r, mo_d3);
+    }
+}
+
+[[gnu::always_inline]] inline void harvard_w2_bwd(
+    const float* __restrict w2_base, float* __restrict gw2_base,
+    __m256 dm0, __m256 dm1, __m256 dm2, __m256 dm3,
+    __m256 dmd0, __m256 dmd1, __m256 dmd2, __m256 dmd3,
+    const float* __restrict zg, const float* __restrict pb,
+    float* __restrict dzg_raw, float* __restrict dpb_harv) noexcept {
+    alignas(32) float dzgi_raw[D_EXP], dzgd_raw[D_EXP];
+    for (int k = 0; k < D_EXP; k += 4) {
+        dot32_4rows(w2_base + k * D, dm0,  dm1,  dm2,  dm3,  dzgi_raw + k);
+        dot32_4rows(w2_base + k * D, dmd0, dmd1, dmd2, dmd3, dzgd_raw + k);
+    }
+    for (int k = 0; k < D_EXP; ++k) {
+        const float zg_k = zg[k];
+        const float pb_k = pb[k];
+        dzg_raw[k]  = dzgi_raw[k] + pb_k * dzgd_raw[k];
+        dpb_harv[k] = zg_k * dzgd_raw[k];
+        axpy32_pre(gw2_base + k * D, dm0,  dm1,  dm2,  dm3,  zg_k);
+        axpy32_pre(gw2_base + k * D, dmd0, dmd1, dmd2, dmd3, zg_k * pb_k);
+    }
+}
+
+[[gnu::always_inline]] inline void mhc_voltage_reg_fwd(
+    const float* __restrict s0_in, const float* __restrict s1_in,
+    const float* __restrict h_mid, const float* __restrict h_in,
+    const float* __restrict moe_s0, const float* __restrict moe_s1,
+    __m256 vms, __m256 vam, __m256 vom_a, __m256 vg0_p, __m256 vg1_p, __m256 vrd, __m256 vom_r,
+    float* __restrict s0_out, float* __restrict s1_out, float* __restrict h_cand,
+    float* __restrict blk_delta_opt, float* __restrict blk_delta_d_opt,
+    float* __restrict reg_inv0_opt, float* __restrict reg_inv1_opt) noexcept {
+    alignas(32) float s0_raw[D], s1_raw[D];
+    for (int i = 0; i < D; i += 8) {
+        __m256 h_out_blk = _mm256_fmadd_ps(vms, _mm256_loadu_ps(moe_s0 + i), _mm256_loadu_ps(h_mid + i));
+        __m256 delta_i = _mm256_sub_ps(h_out_blk, _mm256_loadu_ps(h_in + i));
+        __m256 delta_d = _mm256_mul_ps(vms, _mm256_loadu_ps(moe_s1 + i));
+        if (blk_delta_opt)   _mm256_storeu_ps(blk_delta_opt + i,   delta_i);
+        if (blk_delta_d_opt) _mm256_storeu_ps(blk_delta_d_opt + i, delta_d);
+        __m256 s0v = _mm256_loadu_ps(s0_in + i), s1v = _mm256_loadu_ps(s1_in + i);
+        __m256 s0m = _mm256_fmadd_ps(vom_a, s0v, _mm256_mul_ps(vam, s1v));
+        __m256 s1m = _mm256_fmadd_ps(vam, s0v, _mm256_mul_ps(vom_a, s1v));
+        _mm256_storeu_ps(s0_raw + i, _mm256_fmadd_ps(vg0_p, delta_i, s0m));
+        _mm256_storeu_ps(s1_raw + i, _mm256_fmadd_ps(vg1_p, delta_d, s1m));
+    }
+    const float inv0 = 1.0f / std::sqrt(1.0f + BUS_REG_C * dot32(s0_raw, s0_raw));
+    const float inv1 = 1.0f / std::sqrt(1.0f + BUS_REG_C * dot32(s1_raw, s1_raw));
+    if (reg_inv0_opt) *reg_inv0_opt = inv0;
+    if (reg_inv1_opt) *reg_inv1_opt = inv1;
+    const __m256 vi0 = _mm256_set1_ps(inv0), vi1 = _mm256_set1_ps(inv1);
+    for (int i = 0; i < D; i += 8) {
+        __m256 s0n = _mm256_mul_ps(_mm256_loadu_ps(s0_raw + i), vi0);
+        __m256 s1n = _mm256_mul_ps(_mm256_loadu_ps(s1_raw + i), vi1);
+        _mm256_storeu_ps(s0_out + i, s0n);
+        _mm256_storeu_ps(s1_out + i, s1n);
+        _mm256_storeu_ps(h_cand + i, _mm256_fmadd_ps(vrd, s0n, _mm256_mul_ps(vom_r, s1n)));
+    }
+}
+
+[[gnu::always_inline]] inline void mhc_voltage_reg_bwd(
+    const float* __restrict s0_in, const float* __restrict s1_in,
+    const float* __restrict s0_out, const float* __restrict s1_out,
+    const float* __restrict blk_delta, const float* __restrict blk_delta_d,
+    float reg_inv0, float reg_inv1,
+    __m256 vrd, __m256 vom_r, __m256 vam, __m256 vom_a, __m256 vg0, __m256 vg1,
+    float* __restrict dh_hist_t, float* __restrict d_moe_d_t,
+    float* __restrict d_s0_t, float* __restrict d_s1_t,
+    float& dmhc_r, float& dmhc_m, float& dmhc_p0, float& dmhc_p1) noexcept {
+    alignas(32) float ds0_out[D], ds1_out[D], ds0_n[D], ds1_n[D];
+    for (int i = 0; i < D; i += 8) {
+        __m256 dhc = _mm256_loadu_ps(dh_hist_t + i);
+        _mm256_storeu_ps(ds0_out + i, _mm256_fmadd_ps(vrd,   dhc, _mm256_loadu_ps(d_s0_t + i)));
+        _mm256_storeu_ps(ds1_out + i, _mm256_fmadd_ps(vom_r, dhc, _mm256_loadu_ps(d_s1_t + i)));
+    }
+    for (int i = 0; i < D; ++i) dmhc_r += dh_hist_t[i] * (s0_out[i] - s1_out[i]);
+    const float c0 = BUS_REG_C * dot32(ds0_out, s0_out);
+    const float c1 = BUS_REG_C * dot32(ds1_out, s1_out);
+    const __m256 vc0 = _mm256_set1_ps(c0), vi0 = _mm256_set1_ps(reg_inv0);
+    const __m256 vc1 = _mm256_set1_ps(c1), vi1 = _mm256_set1_ps(reg_inv1);
+    for (int i = 0; i < D; i += 8) {
+        _mm256_storeu_ps(ds0_n + i, _mm256_mul_ps(vi0, _mm256_fnmadd_ps(vc0, _mm256_loadu_ps(s0_out + i), _mm256_loadu_ps(ds0_out + i))));
+        _mm256_storeu_ps(ds1_n + i, _mm256_mul_ps(vi1, _mm256_fnmadd_ps(vc1, _mm256_loadu_ps(s1_out + i), _mm256_loadu_ps(ds1_out + i))));
+    }
+    for (int i = 0; i < D; ++i) {
+        dmhc_m  += (ds0_n[i] - ds1_n[i]) * (s1_in[i] - s0_in[i]);
+        dmhc_p0 += ds0_n[i] * blk_delta[i];
+        dmhc_p1 += ds1_n[i] * blk_delta_d[i];
+    }
+    for (int i = 0; i < D; i += 8) {
+        __m256 v0 = _mm256_loadu_ps(ds0_n + i), v1 = _mm256_loadu_ps(ds1_n + i);
+        _mm256_storeu_ps(dh_hist_t + i, _mm256_mul_ps(vg0, v0));
+        _mm256_storeu_ps(d_moe_d_t + i, _mm256_mul_ps(vg1, v1));
+        _mm256_storeu_ps(d_s0_t + i, _mm256_fmadd_ps(vom_a, v0, _mm256_mul_ps(vam,   v1)));
+        _mm256_storeu_ps(d_s1_t + i, _mm256_fmadd_ps(vam,   v0, _mm256_mul_ps(vom_a, v1)));
+    }
+}
+
 // ---------------- C++26 Compile-Time Precomputed Tables (P1383R2 constexpr <cmath>) ----------------
 struct StaticTables {
     alignas(32) float rope_cos[MAX_T][DH / 2]{};
@@ -1781,15 +1914,8 @@ struct Engine {
                 const __m256 vnac0 = _mm256_set1_ps(tp.na_a16[t][0]), vnac1 = _mm256_set1_ps(tp.na_a16[t][1]);
                 const __m256 vbrc0 = _mm256_set1_ps(tp.br_c[t][0]),   vbrc1 = _mm256_set1_ps(tp.br_c[t][1]);
 
-                // NeuroAttn v3.5: Cross-Bus + Loop Multiplicative Modulation: x_ffn = x_norm * (1 + tanh(s1_norm + loop_emb[l]))!
-                __m256 gm0 = _mm256_add_ps(v_one, fast_tanh_from_sig8(fast_sigmoid8(xm0)));
-                __m256 gm1 = _mm256_add_ps(v_one, fast_tanh_from_sig8(fast_sigmoid8(xm1)));
-                __m256 gm2 = _mm256_add_ps(v_one, fast_tanh_from_sig8(fast_sigmoid8(xm2)));
-                __m256 gm3 = _mm256_add_ps(v_one, fast_tanh_from_sig8(fast_sigmoid8(xm3)));
-                __m256 xf0 = _mm256_mul_ps(_mm256_loadu_ps(tp.x_norm[t]),      gm0);
-                __m256 xf1 = _mm256_mul_ps(_mm256_loadu_ps(tp.x_norm[t] + 8),  gm1);
-                __m256 xf2 = _mm256_mul_ps(_mm256_loadu_ps(tp.x_norm[t] + 16), gm2);
-                __m256 xf3 = _mm256_mul_ps(_mm256_loadu_ps(tp.x_norm[t] + 24), gm3);
+                __m256 xf0, xf1, xf2, xf3;
+                harvard_ffn_mod_fwd(tp.x_norm[t], xm0, xm1, xm2, xm3, xf0, xf1, xf2, xf3);
                 __m256 mo0 = v_zero, mo1 = v_zero, mo2 = v_zero, mo3 = v_zero;
                 __m256 mo_d0 = v_zero, mo_d1 = v_zero, mo_d2 = v_zero, mo_d3 = v_zero;
                 __m256 vfb0 = v_zero, vfb1 = v_zero, vfb2 = v_zero, vfb3 = v_zero;
@@ -1891,24 +2017,8 @@ struct Engine {
                         if (k == 0) vbf2 = _mm256_fmadd_ps(vpbz, _mm256_loadu_ps(na_br_s + m), vbf2);
                         else        vbf3 = _mm256_fmadd_ps(vpbz, _mm256_loadu_ps(na_br_s + m), vbf3);
                     }
-                    // Harvard Split-Bus w2 down-proj: (1 - p_bridge) -> Compute Bus s0, p_bridge -> Data Bus s1!
-                    for (int k = 0; k < D_EXP; ++k) {
-                        const float zg_k = tp.z_gated[t][off + k];
-                        const float pb_k = tp.na_pb[t][off + k];
-                        __m256 vzgi = _mm256_set1_ps(zg_k * (1.0f - pb_k));
-                        __m256 vzgd = _mm256_set1_ps(zg_k * pb_k);
-                        const float* wr = w2 + (base + k) * D;
-                        __m256 w0 = _mm256_loadu_ps(wr),      w1r = _mm256_loadu_ps(wr + 8);
-                        __m256 w2r = _mm256_loadu_ps(wr + 16), w3r = _mm256_loadu_ps(wr + 24);
-                        mo0   = _mm256_fmadd_ps(vzgi, w0,  mo0);
-                        mo1   = _mm256_fmadd_ps(vzgi, w1r, mo1);
-                        mo2   = _mm256_fmadd_ps(vzgi, w2r, mo2);
-                        mo3   = _mm256_fmadd_ps(vzgi, w3r, mo3);
-                        mo_d0 = _mm256_fmadd_ps(vzgd, w0,  mo_d0);
-                        mo_d1 = _mm256_fmadd_ps(vzgd, w1r, mo_d1);
-                        mo_d2 = _mm256_fmadd_ps(vzgd, w2r, mo_d2);
-                        mo_d3 = _mm256_fmadd_ps(vzgd, w3r, mo_d3);
-                    }
+                    harvard_w2_accum_fwd(w2 + base * D, tp.z_gated[t] + off, tp.na_pb[t] + off,
+                                         mo0, mo1, mo2, mo3, mo_d0, mo_d1, mo_d2, mo_d3);
                 }
                 tp.fb_c[t][0] = hsum256(vfb0) * inv_kact;
                 tp.fb_c[t][1] = hsum256(vfb1) * inv_kact;
@@ -1929,8 +2039,6 @@ struct Engine {
                 _mm256_storeu_ps(moe_d[t] + 24,   mo_d3);
             }
 
-            // NeuroAttn v3.6: Harvard Split-Bus mHC + Soft Bus Voltage Regulation (smooth L2 cap at RMS=1.5, 0 extra params!)
-            constexpr float BUS_REG_C = 1.0f / (static_cast<float>(D) * 1.5f * 1.5f);
             float a_mix = fast_sigmoid(P[Layout::mhc_mix + l]);
             float g0_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 0]);
             float g1_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 1]);
@@ -1940,34 +2048,14 @@ struct Engine {
             __m256 vrd = _mm256_set1_ps(r_rd),  vom_r = _mm256_set1_ps(1.0f - r_rd);
 
             for (int t = 0; t < T; ++t) {
-                alignas(32) float s0_raw[D], s1_raw[D];
-                for (int i = 0; i < D; i += 8) {
-                    __m256 h_out_blk = _mm256_fmadd_ps(vms, _mm256_loadu_ps(moe_out[t] + i), _mm256_loadu_ps(tp.h_mid[t] + i));
-                    __m256 delta_i = _mm256_sub_ps(h_out_blk, _mm256_loadu_ps(tp.h_in[t] + i));
-                    __m256 delta_d = _mm256_mul_ps(vms, _mm256_loadu_ps(moe_d[t] + i));
-                    _mm256_storeu_ps(tp.blk_delta[t] + i,   delta_i);
-                    _mm256_storeu_ps(tp.blk_delta_d[t] + i, delta_d);
-                    __m256 s0v = _mm256_loadu_ps(tp.s0_in[t] + i);
-                    __m256 s1v = _mm256_loadu_ps(tp.s1_in[t] + i);
-                    __m256 s0m = _mm256_fmadd_ps(vom_a, s0v, _mm256_mul_ps(vam, s1v));
-                    __m256 s1m = _mm256_fmadd_ps(vam, s0v, _mm256_mul_ps(vom_a, s1v));
-                    _mm256_storeu_ps(s0_raw + i, _mm256_fmadd_ps(vg0_p, delta_i, s0m));
-                    _mm256_storeu_ps(s1_raw + i, _mm256_fmadd_ps(vg1_p, delta_d, s1m));
-                }
-                float inv0 = 1.0f / std::sqrt(1.0f + BUS_REG_C * dot32(s0_raw, s0_raw));
-                float inv1 = 1.0f / std::sqrt(1.0f + BUS_REG_C * dot32(s1_raw, s1_raw));
-                tp.s0_reg_inv[t] = inv0;
-                tp.s1_reg_inv[t] = inv1;
-                __m256 vi0 = _mm256_set1_ps(inv0), vi1 = _mm256_set1_ps(inv1);
-                for (int i = 0; i < D; i += 8) {
-                    __m256 s0n = _mm256_mul_ps(_mm256_loadu_ps(s0_raw + i), vi0);
-                    __m256 s1n = _mm256_mul_ps(_mm256_loadu_ps(s1_raw + i), vi1);
-                    _mm256_storeu_ps(tp.s0_out[t] + i, s0n);
-                    _mm256_storeu_ps(tp.s1_out[t] + i, s1n);
-                    _mm256_storeu_ps(s0[t] + i, s0n);
-                    _mm256_storeu_ps(s1[t] + i, s1n);
-                    _mm256_storeu_ps(tp.h_cand[t] + i, _mm256_fmadd_ps(vrd, s0n, _mm256_mul_ps(vom_r, s1n)));
-                }
+                mhc_voltage_reg_fwd(tp.s0_in[t], tp.s1_in[t], tp.h_mid[t], tp.h_in[t],
+                                    moe_out[t], moe_d[t],
+                                    vms, vam, vom_a, vg0_p, vg1_p, vrd, vom_r,
+                                    tp.s0_out[t], tp.s1_out[t], tp.h_cand[t],
+                                    tp.blk_delta[t], tp.blk_delta_d[t],
+                                    &tp.s0_reg_inv[t], &tp.s1_reg_inv[t]);
+                std::memcpy(s0[t], tp.s0_out[t], sizeof(float) * D);
+                std::memcpy(s1[t], tp.s1_out[t], sizeof(float) * D);
             }
 
             // Cross-loop skip mixing
@@ -2346,7 +2434,6 @@ struct Engine {
             }
 
             // ---- mHC (n=2) Readout, Soft Bus Voltage Regulator, Doubly-Stochastic Mix & Post-Write Backward ----
-            constexpr float BUS_REG_C = 1.0f / (static_cast<float>(D) * 1.5f * 1.5f);
             float a_mix = fast_sigmoid(P[Layout::mhc_mix + l]);
             float g0_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 0]);
             float g1_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 1]);
@@ -2357,38 +2444,12 @@ struct Engine {
             __m256 vg0 = _mm256_set1_ps(g0_p), vg1 = _mm256_set1_ps(g1_p);
 
             for (int t = 0; t < T; ++t) {
-                alignas(32) float ds0_out[D], ds1_out[D], ds0_n[D], ds1_n[D];
-                for (int i = 0; i < D; i += 8) {
-                    __m256 dhc = _mm256_loadu_ps(w.dh_hist[l][t] + i);
-                    _mm256_storeu_ps(ds0_out + i, _mm256_fmadd_ps(vrd,   dhc, _mm256_loadu_ps(w.d_s0[t] + i)));
-                    _mm256_storeu_ps(ds1_out + i, _mm256_fmadd_ps(vom_r, dhc, _mm256_loadu_ps(w.d_s1[t] + i)));
-                }
-                for (int i = 0; i < D; ++i) {
-                    dmhc_r += w.dh_hist[l][t][i] * (tp.s0_out[t][i] - tp.s1_out[t][i]);
-                }
-                // Exact voltage regulator backward: dv = inv * (dy - c * (dy . y) * y)
-                float c0 = BUS_REG_C * dot32(ds0_out, tp.s0_out[t]);
-                float c1 = BUS_REG_C * dot32(ds1_out, tp.s1_out[t]);
-                __m256 vc0 = _mm256_set1_ps(c0), vi0 = _mm256_set1_ps(tp.s0_reg_inv[t]);
-                __m256 vc1 = _mm256_set1_ps(c1), vi1 = _mm256_set1_ps(tp.s1_reg_inv[t]);
-                for (int i = 0; i < D; i += 8) {
-                    _mm256_storeu_ps(ds0_n + i, _mm256_mul_ps(vi0, _mm256_fnmadd_ps(vc0, _mm256_loadu_ps(tp.s0_out[t] + i), _mm256_loadu_ps(ds0_out + i))));
-                    _mm256_storeu_ps(ds1_n + i, _mm256_mul_ps(vi1, _mm256_fnmadd_ps(vc1, _mm256_loadu_ps(tp.s1_out[t] + i), _mm256_loadu_ps(ds1_out + i))));
-                }
-                for (int i = 0; i < D; ++i) {
-                    dmhc_m  += (ds0_n[i] - ds1_n[i]) * (tp.s1_in[t][i] - tp.s0_in[t][i]);
-                    dmhc_p0 += ds0_n[i] * tp.blk_delta[t][i];
-                    dmhc_p1 += ds1_n[i] * tp.blk_delta_d[t][i];
-                }
-                for (int i = 0; i < D; i += 8) {
-                    __m256 v0 = _mm256_loadu_ps(ds0_n + i), v1 = _mm256_loadu_ps(ds1_n + i);
-                    // Harvard Split-Bus: d_delta_i -> dh_hist[l] (Compute Bus), d_delta_d -> d_moe_d (Data Bus)!
-                    _mm256_storeu_ps(w.dh_hist[l][t] + i, _mm256_mul_ps(vg0, v0));
-                    _mm256_storeu_ps(w.d_moe_d[t] + i,    _mm256_mul_ps(vg1, v1));
-                    // Propagate stream gradients through doubly-stochastic H_res^T = H_res
-                    _mm256_storeu_ps(w.d_s0[t] + i, _mm256_fmadd_ps(vom_a, v0, _mm256_mul_ps(vam,   v1)));
-                    _mm256_storeu_ps(w.d_s1[t] + i, _mm256_fmadd_ps(vam,   v0, _mm256_mul_ps(vom_a, v1)));
-                }
+                mhc_voltage_reg_bwd(tp.s0_in[t], tp.s1_in[t], tp.s0_out[t], tp.s1_out[t],
+                                    tp.blk_delta[t], tp.blk_delta_d[t],
+                                    tp.s0_reg_inv[t], tp.s1_reg_inv[t],
+                                    vrd, vom_r, vam, vom_a, vg0, vg1,
+                                    w.dh_hist[l][t], w.d_moe_d[t], w.d_s0[t], w.d_s1[t],
+                                    dmhc_r, dmhc_m, dmhc_p0, dmhc_p1);
             }
             G[Layout::mhc_read + l]         += dmhc_r  * r_rd  * (1.0f - r_rd);
             G[Layout::mhc_mix  + l]         += dmhc_m  * a_mix * (1.0f - a_mix);
@@ -2535,19 +2596,11 @@ struct Engine {
                     const float g_exp = tp.top_g[t][s_i];
                     const __m256 vg_exp = _mm256_set1_ps(g_exp);
 
-                    alignas(32) float dzgi_raw[D_EXP], dzgd_raw[D_EXP], dzg_raw[D_EXP], dpb_harv[D_EXP];
-                    for (int k = 0; k < D_EXP; k += 4) {
-                        dot32_4rows(w2 + (base + k) * D, dm0,  dm1,  dm2,  dm3,  dzgi_raw + k);
-                        dot32_4rows(w2 + (base + k) * D, dmd0, dmd1, dmd2, dmd3, dzgd_raw + k);
-                    }
-                    for (int k = 0; k < D_EXP; ++k) {
-                        const float zg_k = tp.z_gated[t][off + k];
-                        const float pb_k = tp.na_pb[t][off + k];
-                        dzg_raw[k]  = (1.0f - pb_k) * dzgi_raw[k] + pb_k * dzgd_raw[k];
-                        dpb_harv[k] = zg_k * (dzgd_raw[k] - dzgi_raw[k]);
-                        axpy32_pre(gw2 + (base + k) * D, dm0,  dm1,  dm2,  dm3,  zg_k * (1.0f - pb_k));
-                        axpy32_pre(gw2 + (base + k) * D, dmd0, dmd1, dmd2, dmd3, zg_k * pb_k);
-                    }
+                    alignas(32) float dzg_raw[D_EXP], dpb_harv[D_EXP];
+                    harvard_w2_bwd(w2 + base * D, gw2 + base * D,
+                                   dm0, dm1, dm2, dm3, dmd0, dmd1, dmd2, dmd3,
+                                   tp.z_gated[t] + off, tp.na_pb[t] + off,
+                                   dzg_raw, dpb_harv);
 
                     __m256 vdg_exp_acc = v_zero;
                     for (int k = 0; k < D_EXP; k += 8) {
@@ -4314,15 +4367,8 @@ struct Engine {
             const __m256 v_two_c = _mm256_set1_ps(2.0f);
             const __m256 v_half_c = _mm256_set1_ps(0.5f);
 
-            // NeuroAttn v3.5: Cross-Bus + Loop Multiplicative Modulation: x_ffn = x_norm * (1 + tanh(s1_norm + loop_emb[l]))!
-            __m256 gm0 = _mm256_add_ps(v_one, fast_tanh_from_sig8(fast_sigmoid8(xm0)));
-            __m256 gm1 = _mm256_add_ps(v_one, fast_tanh_from_sig8(fast_sigmoid8(xm1)));
-            __m256 gm2 = _mm256_add_ps(v_one, fast_tanh_from_sig8(fast_sigmoid8(xm2)));
-            __m256 gm3 = _mm256_add_ps(v_one, fast_tanh_from_sig8(fast_sigmoid8(xm3)));
-            __m256 xf0 = _mm256_mul_ps(_mm256_loadu_ps(x_norm),      gm0);
-            __m256 xf1 = _mm256_mul_ps(_mm256_loadu_ps(x_norm + 8),  gm1);
-            __m256 xf2 = _mm256_mul_ps(_mm256_loadu_ps(x_norm + 16), gm2);
-            __m256 xf3 = _mm256_mul_ps(_mm256_loadu_ps(x_norm + 24), gm3);
+            __m256 xf0, xf1, xf2, xf3;
+            harvard_ffn_mod_fwd(x_norm, xm0, xm1, xm2, xm3, xf0, xf1, xf2, xf3);
             __m256 mo0 = v_zero, mo1 = v_zero, mo2 = v_zero, mo3 = v_zero;
             __m256 mo_d0 = v_zero, mo_d1 = v_zero, mo_d2 = v_zero, mo_d3 = v_zero;
             __m256 vfb0 = v_zero, vfb1 = v_zero, vfb2 = v_zero, vfb3 = v_zero;
@@ -4391,23 +4437,7 @@ struct Engine {
                     if (k == 0) vbf2 = _mm256_fmadd_ps(vpbz, _mm256_loadu_ps(na_br_s_all + m), vbf2);
                     else        vbf3 = _mm256_fmadd_ps(vpbz, _mm256_loadu_ps(na_br_s_all + m), vbf3);
                 }
-                for (int k = 0; k < D_EXP; ++k) {
-                    const float zg_k = zg[k];
-                    const float pb_k = pb_arr[k];
-                    __m256 vzgi = _mm256_set1_ps(zg_k * (1.0f - pb_k));
-                    __m256 vzgd = _mm256_set1_ps(zg_k * pb_k);
-                    const float* wr = w2 + (base + k) * D;
-                    __m256 w0 = _mm256_loadu_ps(wr),      w1r = _mm256_loadu_ps(wr + 8);
-                    __m256 w2r = _mm256_loadu_ps(wr + 16), w3r = _mm256_loadu_ps(wr + 24);
-                    mo0   = _mm256_fmadd_ps(vzgi, w0,  mo0);
-                    mo1   = _mm256_fmadd_ps(vzgi, w1r, mo1);
-                    mo2   = _mm256_fmadd_ps(vzgi, w2r, mo2);
-                    mo3   = _mm256_fmadd_ps(vzgi, w3r, mo3);
-                    mo_d0 = _mm256_fmadd_ps(vzgd, w0,  mo_d0);
-                    mo_d1 = _mm256_fmadd_ps(vzgd, w1r, mo_d1);
-                    mo_d2 = _mm256_fmadd_ps(vzgd, w2r, mo_d2);
-                    mo_d3 = _mm256_fmadd_ps(vzgd, w3r, mo_d3);
-                }
+                harvard_w2_accum_fwd(w2 + base * D, zg, pb_arr, mo0, mo1, mo2, mo3, mo_d0, mo_d1, mo_d2, mo_d3);
             }
             prev_fb[0] = hsum256(vfb0) * inv_kact;
             prev_fb[1] = hsum256(vfb1) * inv_kact;
@@ -4418,7 +4448,11 @@ struct Engine {
             prev_fb_br[2] = hsum256(vbf2) * inv_kact;
             prev_fb_br[3] = hsum256(vbf3) * inv_kact;
 
-            constexpr float BUS_REG_C = 1.0f / (static_cast<float>(D) * 1.5f * 1.5f);
+            alignas(32) float moe_s0[D], moe_s1[D], h_cand[D];
+            _mm256_storeu_ps(moe_s0,      mo0);   _mm256_storeu_ps(moe_s0 + 8,  mo1);
+            _mm256_storeu_ps(moe_s0 + 16, mo2);   _mm256_storeu_ps(moe_s0 + 24, mo3);
+            _mm256_storeu_ps(moe_s1,      mo_d0); _mm256_storeu_ps(moe_s1 + 8,  mo_d1);
+            _mm256_storeu_ps(moe_s1 + 16, mo_d2); _mm256_storeu_ps(moe_s1 + 24, mo_d3);
             __m256 vms = _mm256_set1_ps(RES_SCALE * INV_SQRT_E);
             float a_mix = fast_sigmoid(P[Layout::mhc_mix + l]);
             float g0_p  = 2.0f * fast_sigmoid(P[Layout::mhc_post + l * 2 + 0]);
@@ -4427,30 +4461,9 @@ struct Engine {
             __m256 vam = _mm256_set1_ps(a_mix), vom_a = _mm256_set1_ps(1.0f - a_mix);
             __m256 vg0_p = _mm256_set1_ps(g0_p), vg1_p = _mm256_set1_ps(g1_p);
             __m256 vrd = _mm256_set1_ps(r_rd),  vom_r = _mm256_set1_ps(1.0f - r_rd);
-            alignas(32) float h_cand[D], s0_raw[D], s1_raw[D];
-            __m256 mo[4]   = {mo0,   mo1,   mo2,   mo3};
-            __m256 mo_d[4] = {mo_d0, mo_d1, mo_d2, mo_d3};
-            for (int c = 0; c < 4; ++c) {
-                int i = c * 8;
-                __m256 h_out_blk = _mm256_fmadd_ps(vms, mo[c], _mm256_loadu_ps(h_mid + i));
-                __m256 delta_i = _mm256_sub_ps(h_out_blk, _mm256_loadu_ps(h_in + i));
-                __m256 delta_d = _mm256_mul_ps(vms, mo_d[c]);
-                __m256 s0v = _mm256_loadu_ps(s0 + i), s1v = _mm256_loadu_ps(s1 + i);
-                __m256 s0m = _mm256_fmadd_ps(vom_a, s0v, _mm256_mul_ps(vam, s1v));
-                __m256 s1m = _mm256_fmadd_ps(vam, s0v, _mm256_mul_ps(vom_a, s1v));
-                _mm256_storeu_ps(s0_raw + i, _mm256_fmadd_ps(vg0_p, delta_i, s0m));
-                _mm256_storeu_ps(s1_raw + i, _mm256_fmadd_ps(vg1_p, delta_d, s1m));
-            }
-            float inv0 = 1.0f / std::sqrt(1.0f + BUS_REG_C * dot32(s0_raw, s0_raw));
-            float inv1 = 1.0f / std::sqrt(1.0f + BUS_REG_C * dot32(s1_raw, s1_raw));
-            __m256 vi0 = _mm256_set1_ps(inv0), vi1 = _mm256_set1_ps(inv1);
-            for (int i = 0; i < D; i += 8) {
-                __m256 s0n = _mm256_mul_ps(_mm256_loadu_ps(s0_raw + i), vi0);
-                __m256 s1n = _mm256_mul_ps(_mm256_loadu_ps(s1_raw + i), vi1);
-                _mm256_storeu_ps(s0 + i, s0n);
-                _mm256_storeu_ps(s1 + i, s1n);
-                _mm256_storeu_ps(h_cand + i, _mm256_fmadd_ps(vrd, s0n, _mm256_mul_ps(vom_r, s1n)));
-            }
+            mhc_voltage_reg_fwd(s0, s1, h_mid, h_in, moe_s0, moe_s1,
+                                vms, vam, vom_a, vg0_p, vg1_p, vrd, vom_r,
+                                s0, s1, h_cand, nullptr, nullptr, nullptr, nullptr);
 
             std::memcpy(h_cand_hist[l], h_cand, sizeof(float) * D);
             if (l == 0) {
