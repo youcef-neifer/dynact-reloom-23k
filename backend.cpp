@@ -433,6 +433,90 @@ inline void gemm_nn_d32_2t(const float* __restrict A, int ldA,
     }
 }
 
+// Generic contiguous TwinCore-style [N_STRIPES, D, 8] vertical SIMD SGEMM (ZERO haddps, 8 FMA chains!)
+template <int N_STRIPES>
+inline void gemm_nt_stripe_d32(const float* __restrict X, int ldX,
+                               const float (* __restrict W_stripe)[D][8],
+                               float* __restrict Y, int ldY, int T) noexcept {
+    int t = 0;
+    for (; t + 4 <= T; t += 4) {
+        const float* x0 = X + (t + 0) * ldX;
+        const float* x1 = X + (t + 1) * ldX;
+        const float* x2 = X + (t + 2) * ldX;
+        const float* x3 = X + (t + 3) * ldX;
+        float* y0 = Y + (t + 0) * ldY;
+        float* y1 = Y + (t + 1) * ldY;
+        float* y2 = Y + (t + 2) * ldY;
+        float* y3 = Y + (t + 3) * ldY;
+        int s = 0;
+        for (; s + 2 <= N_STRIPES; s += 2) {
+            const float (*w0s)[8] = W_stripe[s + 0];
+            const float (*w1s)[8] = W_stripe[s + 1];
+            __m256 w0 = _mm256_load_ps(w0s[0]), w1 = _mm256_load_ps(w1s[0]);
+            __m256 vx;
+            vx = _mm256_broadcast_ss(x0); __m256 c00 = _mm256_mul_ps(vx, w0), c01 = _mm256_mul_ps(vx, w1);
+            vx = _mm256_broadcast_ss(x1); __m256 c10 = _mm256_mul_ps(vx, w0), c11 = _mm256_mul_ps(vx, w1);
+            vx = _mm256_broadcast_ss(x2); __m256 c20 = _mm256_mul_ps(vx, w0), c21 = _mm256_mul_ps(vx, w1);
+            vx = _mm256_broadcast_ss(x3); __m256 c30 = _mm256_mul_ps(vx, w0), c31 = _mm256_mul_ps(vx, w1);
+            for (int k = 1; k < D; ++k) {
+                w0 = _mm256_load_ps(w0s[k]); w1 = _mm256_load_ps(w1s[k]);
+                vx = _mm256_broadcast_ss(x0 + k); c00 = _mm256_fmadd_ps(vx, w0, c00); c01 = _mm256_fmadd_ps(vx, w1, c01);
+                vx = _mm256_broadcast_ss(x1 + k); c10 = _mm256_fmadd_ps(vx, w0, c10); c11 = _mm256_fmadd_ps(vx, w1, c11);
+                vx = _mm256_broadcast_ss(x2 + k); c20 = _mm256_fmadd_ps(vx, w0, c20); c21 = _mm256_fmadd_ps(vx, w1, c21);
+                vx = _mm256_broadcast_ss(x3 + k); c30 = _mm256_fmadd_ps(vx, w0, c30); c31 = _mm256_fmadd_ps(vx, w1, c31);
+            }
+            _mm256_storeu_ps(y0 + s * 8, c00); _mm256_storeu_ps(y0 + (s + 1) * 8, c01);
+            _mm256_storeu_ps(y1 + s * 8, c10); _mm256_storeu_ps(y1 + (s + 1) * 8, c11);
+            _mm256_storeu_ps(y2 + s * 8, c20); _mm256_storeu_ps(y2 + (s + 1) * 8, c21);
+            _mm256_storeu_ps(y3 + s * 8, c30); _mm256_storeu_ps(y3 + (s + 1) * 8, c31);
+        }
+        if constexpr (N_STRIPES % 2 == 1) {
+            const float (*w0s)[8] = W_stripe[s];
+            __m256 w0 = _mm256_load_ps(w0s[0]);
+            __m256 c0 = _mm256_mul_ps(_mm256_broadcast_ss(x0), w0);
+            __m256 c1 = _mm256_mul_ps(_mm256_broadcast_ss(x1), w0);
+            __m256 c2 = _mm256_mul_ps(_mm256_broadcast_ss(x2), w0);
+            __m256 c3 = _mm256_mul_ps(_mm256_broadcast_ss(x3), w0);
+            for (int k = 1; k < D; ++k) {
+                w0 = _mm256_load_ps(w0s[k]);
+                c0 = _mm256_fmadd_ps(_mm256_broadcast_ss(x0 + k), w0, c0);
+                c1 = _mm256_fmadd_ps(_mm256_broadcast_ss(x1 + k), w0, c1);
+                c2 = _mm256_fmadd_ps(_mm256_broadcast_ss(x2 + k), w0, c2);
+                c3 = _mm256_fmadd_ps(_mm256_broadcast_ss(x3 + k), w0, c3);
+            }
+            _mm256_storeu_ps(y0 + s * 8, c0);
+            _mm256_storeu_ps(y1 + s * 8, c1);
+            _mm256_storeu_ps(y2 + s * 8, c2);
+            _mm256_storeu_ps(y3 + s * 8, c3);
+        }
+    }
+    for (; t < T; ++t) {
+        const float* xt = X + t * ldX;
+        float* yt = Y + t * ldY;
+        int s = 0;
+        for (; s + 2 <= N_STRIPES; s += 2) {
+            const float (*w0s)[8] = W_stripe[s + 0];
+            const float (*w1s)[8] = W_stripe[s + 1];
+            __m256 vx = _mm256_broadcast_ss(xt);
+            __m256 c0 = _mm256_mul_ps(vx, _mm256_load_ps(w0s[0]));
+            __m256 c1 = _mm256_mul_ps(vx, _mm256_load_ps(w1s[0]));
+            for (int k = 1; k < D; ++k) {
+                vx = _mm256_broadcast_ss(xt + k);
+                c0 = _mm256_fmadd_ps(vx, _mm256_load_ps(w0s[k]), c0);
+                c1 = _mm256_fmadd_ps(vx, _mm256_load_ps(w1s[k]), c1);
+            }
+            _mm256_storeu_ps(yt + s * 8,       c0);
+            _mm256_storeu_ps(yt + (s + 1) * 8, c1);
+        }
+        if constexpr (N_STRIPES % 2 == 1) {
+            const float (*w0s)[8] = W_stripe[s];
+            __m256 c0 = _mm256_mul_ps(_mm256_broadcast_ss(xt), _mm256_load_ps(w0s[0]));
+            for (int k = 1; k < D; ++k) c0 = _mm256_fmadd_ps(_mm256_broadcast_ss(xt + k), _mm256_load_ps(w0s[k]), c0);
+            _mm256_storeu_ps(yt + s * 8, c0);
+        }
+    }
+}
+
 // TwinCore-style [2, D, 8] vertical SIMD SGEMM with indirect token indexing (ZERO haddps, ZERO memcpy!)
 // 4 tokens x 16 outputs = 8 independent FMA chains in a single k=0..31 pass (11 YMM regs, 0 spills!)
 inline void gemm_nt_stripe16_d32_idx(const float (* __restrict X)[D], const int16_t* __restrict tok,
@@ -1648,12 +1732,34 @@ struct Engine {
 
     struct alignas(32) PackedWeights {
         float w1_stripe[E][2][D][8]; // 48 KiB TwinCore vertical SIMD stripes for w1
-        float w2_stripe[E][2][D][8]; // 48 KiB TwinCore vertical SIMD stripes for w2
-        ExpertNeuW neu_w[E];         // 57 KiB L1d-contiguous AoSoA neuron weights (total 153 KiB, L2-resident!)
+        float w2_stripe[E][2][D][8];          // 48 KiB TwinCore vertical SIMD stripes for w2
+        float w_qkv_stripe[N_ATTN][12][D][8]; // 24 KiB vertical SIMD stripes for w_qkv
+        float w_proj_stripe[N_ATTN][4][D][8]; //  8 KiB vertical SIMD stripes for w_proj
+        float er_w_stripe[3][D][8];           //  3 KiB vertical SIMD stripes for exp_route_w
+        float er_a_stripe[3][D][8];           //  3 KiB vertical SIMD stripes for exp_route_attn
+        float na_u_stripe[2][D][8];           //  2 KiB vertical SIMD stripes for na_u
+        ExpertNeuW neu_w[E];                  // 57 KiB L1d-contiguous AoSoA neuron weights (total 193 KiB, L2-resident!)
     };
     PackedWeights packed;
 
     void pack_weights(const float* P) noexcept {
+        auto pack_mat = [](float (*dst)[D][8], const float* src, int n_stripes) noexcept {
+            for (int s = 0; s < n_stripes; ++s) {
+                for (int k = 0; k < D; ++k) {
+                    for (int r = 0; r < 8; ++r) {
+                        dst[s][k][r] = src[(s * 8 + r) * D + k];
+                    }
+                }
+            }
+        };
+        for (int b = 0; b < N_ATTN; ++b) {
+            pack_mat(packed.w_qkv_stripe[b],  P + Layout::w_qkv  + b * (3 * D * D), 12);
+            pack_mat(packed.w_proj_stripe[b], P + Layout::w_proj + b * (D * D),      4);
+        }
+        pack_mat(packed.er_w_stripe, P + Layout::exp_route_w,    3);
+        pack_mat(packed.er_a_stripe, P + Layout::exp_route_attn, 3);
+        pack_mat(packed.na_u_stripe, P + Layout::na_u,           2);
+
         const float* w1      = P + Layout::w1;
         const float* w2      = P + Layout::w2;
         const float* tau     = P + Layout::sh_tau;
@@ -1963,7 +2069,7 @@ struct Engine {
             const __m256 v_two = _mm256_set1_ps(2.0f);
 
             // 4-token register-blocked SGEMM for QKV projection!
-            gemm_nt_d32(&tp.n1_out[0][0], D, w_qkv, &tp.qkv_raw[0][0], 3 * D, T, 3 * D);
+            gemm_nt_stripe_d32<12>(&tp.n1_out[0][0], D, packed.w_qkv_stripe[blk], &tp.qkv_raw[0][0], 3 * D, T);
 
             for (int t = 0; t < T; ++t) {
                 float cg = fast_sigmoid(dot32(cg_w, tp.n1_out[t]) + cg_b);
@@ -2228,7 +2334,7 @@ struct Engine {
                 }
             }
             alignas(32) float proj_all[MAX_T][D];
-            gemm_nt_d32(&w.gated_buf[0][0], D, w_proj, &proj_all[0][0], D, T, D);
+            gemm_nt_stripe_d32<4>(&w.gated_buf[0][0], D, packed.w_proj_stripe[blk], &proj_all[0][0], D, T);
             __m256 vrs = _mm256_set1_ps(RES_SCALE);
             for (int t = 0; t < T; ++t) {
                 for (int i = 0; i < D; i += 8) {
@@ -2289,21 +2395,37 @@ struct Engine {
             alignas(32) float moe_out[MAX_T][D];
             alignas(32) float moe_d[MAX_T][D];
             alignas(32) float x_ffn_buf[MAX_T][D];
+            alignas(32) float x_cond_all[MAX_T][D];
+            alignas(32) float r_sf_all[MAX_T][E];
+            alignas(32) float r_sa_all[MAX_T][E];
             float tc_buf[MAX_T][2];
             int16_t exp_tok[E][MAX_T];
             int8_t  exp_slot[E][MAX_T];
             int     exp_cnt_l[E]{};
-            for (int t = 0; t < T; ++t) {
-                alignas(32) float x_cond[D], x_mem[D];
-                for (int i = 0; i < D; i += 8) {
-                    __m256 vl = _mm256_loadu_ps(lemb + i);
-                    _mm256_storeu_ps(x_cond + i, _mm256_add_ps(_mm256_loadu_ps(tp.x_norm[t] + i), vl));
-                    _mm256_storeu_ps(x_mem  + i, _mm256_add_ps(_mm256_loadu_ps(tp.s1_norm[t] + i), vl));
+
+            {
+                __m256 vl0 = _mm256_loadu_ps(lemb),      vl1 = _mm256_loadu_ps(lemb + 8);
+                __m256 vl2 = _mm256_loadu_ps(lemb + 16), vl3 = _mm256_loadu_ps(lemb + 24);
+                for (int t = 0; t < T; ++t) {
+                    _mm256_store_ps(x_cond_all[t],      _mm256_add_ps(_mm256_loadu_ps(tp.x_norm[t]),      vl0));
+                    _mm256_store_ps(x_cond_all[t] + 8,  _mm256_add_ps(_mm256_loadu_ps(tp.x_norm[t] + 8),  vl1));
+                    _mm256_store_ps(x_cond_all[t] + 16, _mm256_add_ps(_mm256_loadu_ps(tp.x_norm[t] + 16), vl2));
+                    _mm256_store_ps(x_cond_all[t] + 24, _mm256_add_ps(_mm256_loadu_ps(tp.x_norm[t] + 24), vl3));
                 }
-                __m256 xc0 = _mm256_loadu_ps(x_cond),      xc1 = _mm256_loadu_ps(x_cond + 8);
-                __m256 xc2 = _mm256_loadu_ps(x_cond + 16), xc3 = _mm256_loadu_ps(x_cond + 24);
-                __m256 xm0 = _mm256_loadu_ps(x_mem),       xm1 = _mm256_loadu_ps(x_mem + 8);
-                __m256 xm2 = _mm256_loadu_ps(x_mem + 16),  xm3 = _mm256_loadu_ps(x_mem + 24);
+            }
+            // Batched zero-haddps vertical SIMD projections for Cartesian router & 16D NeuroAttn readout!
+            gemm_nt_stripe_d32<3>(&x_cond_all[0][0], D, packed.er_w_stripe, &r_sf_all[0][0], E, T);
+            gemm_nt_stripe_d32<3>(&tp.attn_v[0][0],  D, packed.er_a_stripe, &r_sa_all[0][0], E, T);
+            gemm_nt_stripe_d32<2>(&tp.attn_v[0][0],  D, packed.na_u_stripe, &tp.na_a16[0][0], D_EXP, T);
+
+            for (int t = 0; t < T; ++t) {
+                const float* x_cond = x_cond_all[t];
+                alignas(32) float x_mem[D];
+                for (int i = 0; i < D; i += 8) {
+                    _mm256_store_ps(x_mem + i, _mm256_add_ps(_mm256_loadu_ps(tp.s1_norm[t] + i), _mm256_loadu_ps(lemb + i)));
+                }
+                __m256 xm0 = _mm256_load_ps(x_mem),      xm1 = _mm256_load_ps(x_mem + 8);
+                __m256 xm2 = _mm256_load_ps(x_mem + 16), xm3 = _mm256_load_ps(x_mem + 24);
                 __m256 av0 = _mm256_loadu_ps(tp.attn_v[t]),      av1 = _mm256_loadu_ps(tp.attn_v[t] + 8);
                 __m256 av2 = _mm256_loadu_ps(tp.attn_v[t] + 16), av3 = _mm256_loadu_ps(tp.attn_v[t] + 24);
 
@@ -2360,11 +2482,9 @@ struct Engine {
                 }
 
                 // ---- 2. Cartesian (Attention x FFN) Product-Key Expert Router (E0 shared + Top-2 of E1..E23) ----
-                alignas(32) float r_sf[E], r_sa[E], r_sc[E];
-                for (int e = 0; e < E; e += 4) {
-                    dot32_4rows(er_w + e * D, xc0, xc1, xc2, xc3, r_sf + e);
-                    dot32_4rows(er_a + e * D, av0, av1, av2, av3, r_sa + e);
-                }
+                const float* r_sf = r_sf_all[t];
+                const float* r_sa = r_sa_all[t];
+                alignas(32) float r_sc[E];
                 for (int e = 0; e < E; e += 8) {
                     __m256 vsf = _mm256_loadu_ps(r_sf + e);
                     __m256 vsa = _mm256_loadu_ps(r_sa + e);
@@ -2406,8 +2526,6 @@ struct Engine {
                 for (int r = 0; r < ACT_R; ++r) tp.act_c[t][r] = dot32(au_w + r * D, x_cond);
                 tp.na_s[t][0] = dot32(na_r_w + 0 * D, x_cond) + na_r_b[0];
                 tp.na_s[t][1] = dot32(na_r_w + 1 * D, x_cond) + na_r_b[1];
-                // Full-rank 16D attention projection (4x wider than rank-4!)
-                for (int r = 0; r < D_EXP; r += 4) dot32_4rows(na_u_w + r * D, av0, av1, av2, av3, tp.na_a16[t] + r);
                 tc_buf[t][0] = std::tanh(tp.na_a16[t][0]);
                 tc_buf[t][1] = std::tanh(tp.br_c[t][0]);
 
@@ -4094,171 +4212,231 @@ struct Engine {
         for (int s = 0; s < E; ++s) slices[n_sl++] = {Layout::w1     + s * D_EXP * D, D_EXP, D, 1.25f};
         for (int s = 0; s < E; ++s) slices[n_sl++] = {Layout::w2     + s * D_EXP * D, D_EXP, D, 1.25f};
 
-        constexpr float rms_match = 0.45f;
-        #pragma omp parallel for num_threads(n_threads) schedule(static)
-        for (int si = 0; si < n_sl; ++si) {
-            const int base = slices[si].base;
-            const int rows = slices[si].rows;
-            const int cols = slices[si].cols;
-            const float grok_a_max = slices[si].grok_a_max;
-            alignas(32) float g_nes[32 * 32];
-            alignas(32) float upd[32 * 32];
-
-            for (int r = 0; r < rows; ++r) {
-                int row_off = base + r * cols;
-                float dot_ge = 0.0f, ng2 = 0.0f, ne2 = 0.0f;
-                for (int c = 0; c < cols; ++c) {
-                    int idx = row_off + c;
-                    float g = G[idx] * clip;
-                    float e_prev = grok_ema[idx];
-                    dot_ge += g * e_prev;
-                    ng2 += g * g;
-                    ne2 += e_prev * e_prev;
-                }
-                float cos_sim = dot_ge / (std::sqrt(ng2 * ne2) + 1e-8f);
-                float local_a = (cos_sim > 0.0f) ? (grok_a_max * cos_sim) : 0.0f;
-                for (int c = 0; c < cols; ++c) {
-                    int idx = row_off + c;
-                    float g = G[idx] * clip;
-                    grok_ema[idx] = grok_b * grok_ema[idx] + (1.0f - grok_b) * g;
-                    float gf = g + local_a * grok_ema[idx];
-                    opt_m[idx] = mu * opt_m[idx] + gf;
-                    g_nes[r * cols + c] = gf + mu * opt_m[idx];
-                }
-            }
-            newton_schulz_2d(upd, g_nes, rows, cols, 4);
-
-            float inv_cols = 1.0f / static_cast<float>(cols);
-            for (int r = 0; r < rows; ++r) {
-                float row_ms = 0.0f;
-                const float* ur = upd + r * cols;
-                for (int c = 0; c < cols; ++c) row_ms += ur[c] * ur[c];
-                row_ms *= inv_cols;
-
-                float vr = b2_nm * opt_v[base + r] + (1.0f - b2_nm) * row_ms;
-                opt_v[base + r] = vr;
-                float row_scale = rms_match / (std::sqrt(vr / bc2_nm) + 1e-7f);
-
-                int row_off = base + r * cols;
-                for (int c = 0; c < cols; ++c) {
-                    int idx = row_off + c;
-                    float u = ur[c] * row_scale;
-                    float p = params[idx];
-                    float wd_term = (u * p > 0.0f) ? (wd_circuit * p) : 0.0f;
-                    params[idx] = p - lr_muon * (u + wd_term);
-                }
-            }
-        }
-
-        // Per-chunk local cosine-gated Grokfast Adam (for embeddings per-token or scalar groups)
-        auto update_adam_chunked = [&](int off, int n_chunks, int chunk_sz, float wd, float grok_a_max) {
+        struct AdamChunk { int base; int len; float wd; float grok_a_max; };
+        AdamChunk achunks[160];
+        int n_ac = 0;
+        auto add_adam = [&](int off, int n_chunks, int chunk_sz, float wd, float grok_a_max) {
             for (int ch = 0; ch < n_chunks; ++ch) {
-                int base = off + ch * chunk_sz;
-                float dot_ge = 0.0f, ng2 = 0.0f, ne2 = 0.0f;
-                for (int i = 0; i < chunk_sz; ++i) {
-                    int idx = base + i;
-                    float g = G[idx] * clip;
-                    float e_prev = grok_ema[idx];
-                    dot_ge += g * e_prev;
-                    ng2 += g * g;
-                    ne2 += e_prev * e_prev;
-                }
-                float cos_sim = dot_ge / (std::sqrt(ng2 * ne2) + 1e-8f);
-                float local_a = (cos_sim > 0.0f) ? (grok_a_max * cos_sim) : 0.0f;
-                for (int i = 0; i < chunk_sz; ++i) {
-                    int idx = base + i;
-                    float g = G[idx] * clip;
-                    grok_ema[idx] = grok_b * grok_ema[idx] + (1.0f - grok_b) * g;
-                    float gf = g + local_a * grok_ema[idx];
-                    opt_m[idx] = b1 * opt_m[idx] + (1.0f - b1) * gf;
-                    opt_v[idx] = b2 * opt_v[idx] + (1.0f - b2) * gf * gf;
-                    float u = (opt_m[idx] / bc1) / (std::sqrt(opt_v[idx]) / bc2_sqrt + eps);
-                    float p = params[idx];
-                    float wd_term = (wd > 0.0f && u * p > 0.0f) ? (wd * p) : 0.0f;
-                    params[idx] = p - lr_adam * (u + wd_term);
-                }
+                achunks[n_ac++] = {off + ch * chunk_sz, chunk_sz, wd, grok_a_max};
             }
         };
+        add_adam(Layout::tok_emb, V, D, wd_emb, 0.50f);
+        add_adam(Layout::norm1, 2 * L + 1, D, 0.0f, 1.0f);
+        add_adam(Layout::conv_w0, 1, Layout::q_norm - Layout::conv_w0, 0.0f, 1.0f);
+        add_adam(Layout::q_norm, 1, Layout::rel_bias - Layout::q_norm, 0.0f, 1.0f);
+        add_adam(Layout::rel_bias, N_ATTN * H, MAX_T, 0.0f, 0.75f);
+        add_adam(Layout::rho_loop_b, 1, Layout::w1 - Layout::rho_loop_b, 0.0f, 1.0f);
+        add_adam(Layout::sh_tau, 4, M, 0.0f, 1.0f);
+        add_adam(Layout::act_router, 1, Layout::loop_emb - Layout::act_router, 0.0f, 1.0f);
+        add_adam(Layout::loop_emb, L, D, 0.0f, 1.0f);
+        add_adam(Layout::exp_route_w, 1, Layout::mhc_mix - Layout::exp_route_w, 0.0f, 1.0f);
+        add_adam(Layout::mhc_mix, 1, Layout::mtp1_v - Layout::mhc_mix, 0.0f, 1.0f);
+        add_adam(Layout::mtp1_v, 1, Layout::TOTAL - Layout::mtp1_v, 0.0f, 0.75f);
 
-        // Embeddings -> Per-Token Local Cosine-Gated Grokfast (max 0.50) + Cautious tiny WD
-        update_adam_chunked(Layout::tok_emb, V, D, wd_emb, 0.50f);
+        constexpr float rms_match = 0.45f;
+        const float inv_bc1 = 1.0f / bc1;
+        const float inv_bc2_sqrt = 1.0f / bc2_sqrt;
+        const float ema_d = std::min(0.995f, 1.0f - 1.0f / static_cast<float>(opt_step + 10));
+        const float om_d = 1.0f - ema_d;
 
-        // Norms / Dynamic Attention / Per-Neuron SparseHarmonic / Self-Routing -> Semantic per-subsystem Local Grokfast
-        update_adam_chunked(Layout::norm1, 2 * L + 1, D, 0.0f, 1.0f);
-        update_adam_chunked(Layout::conv_w0, 1, Layout::q_norm - Layout::conv_w0, 0.0f, 1.0f);
-        update_adam_chunked(Layout::q_norm, 1, Layout::rel_bias - Layout::q_norm, 0.0f, 1.0f);
-        update_adam_chunked(Layout::rel_bias, N_ATTN * H, MAX_T, 0.0f, 0.75f);
-        update_adam_chunked(Layout::rho_loop_b, 1, Layout::w1 - Layout::rho_loop_b, 0.0f, 1.0f);
-        update_adam_chunked(Layout::sh_tau, 4, M, 0.0f, 1.0f);
-        update_adam_chunked(Layout::act_router, 1, Layout::loop_emb - Layout::act_router, 0.0f, 1.0f);
-        update_adam_chunked(Layout::loop_emb, L, D, 0.0f, 1.0f);
-        update_adam_chunked(Layout::exp_route_w, 1, Layout::mhc_mix - Layout::exp_route_w, 0.0f, 1.0f);
-        update_adam_chunked(Layout::mhc_mix, 1, Layout::mtp1_v - Layout::mhc_mix, 0.0f, 1.0f);
-        update_adam_chunked(Layout::mtp1_v, 1, Layout::TOTAL - Layout::mtp1_v, 0.0f, 0.75f);
+        #pragma omp parallel num_threads(n_threads)
+        {
+            #pragma omp for schedule(static) nowait
+            for (int si = 0; si < n_sl; ++si) {
+                const int base = slices[si].base;
+                const int rows = slices[si].rows;
+                const int cols = slices[si].cols;
+                const float grok_a_max = slices[si].grok_a_max;
+                alignas(32) float g_nes[32 * 32];
+                alignas(32) float upd[32 * 32];
 
-        // Tiny unconditional decay on 2*sigmoid gate logits to prevent permanent boundary saturation (0.00 / 2.00)
-        const float gate_keep = 1.0f - lr_adam * 0.01f;
-        for (int i = Layout::qkv_loop_mod; i < Layout::q_norm; ++i) params[i] *= gate_keep;
-        for (int i = Layout::proj_loop_mod; i < Layout::v_res_logit; ++i) params[i] *= gate_keep;
-        // Allow Tri-Role logits to commit sharply (no decay toward uniform soup; gentle [-4,4] safety clamp)
-        for (int i = Layout::na_router; i < Layout::na_u; ++i) params[i] = std::clamp(params[i], -4.0f, 4.0f);
-        for (int m = 0; m < M; ++m) params[Layout::na_gamma + m] = std::clamp(params[Layout::na_gamma + m], -2.0f, 2.0f);
+                for (int r = 0; r < rows; ++r) {
+                    int row_off = base + r * cols;
+                    float dot_ge = 0.0f, ng2 = 0.0f, ne2 = 0.0f;
+                    for (int c = 0; c < cols; ++c) {
+                        int idx = row_off + c;
+                        float g = G[idx] * clip;
+                        float e_prev = grok_ema[idx];
+                        dot_ge += g * e_prev;
+                        ng2 += g * g;
+                        ne2 += e_prev * e_prev;
+                    }
+                    float cos_sim = dot_ge / (std::sqrt(ng2 * ne2) + 1e-8f);
+                    float local_a = (cos_sim > 0.0f) ? (grok_a_max * cos_sim) : 0.0f;
+                    for (int c = 0; c < cols; ++c) {
+                        int idx = row_off + c;
+                        float g = G[idx] * clip;
+                        grok_ema[idx] = grok_b * grok_ema[idx] + (1.0f - grok_b) * g;
+                        float gf = g + local_a * grok_ema[idx];
+                        opt_m[idx] = mu * opt_m[idx] + gf;
+                        g_nes[r * cols + c] = gf + mu * opt_m[idx];
+                    }
+                }
+                newton_schulz_2d(upd, g_nes, rows, cols, 4);
 
-        // Block-specialized positional bounds: Block 0 (l=0,2,4) = free local/prev-tok [-2.5, +4.0], Block 1 (l=1,3,5) = global induction/copy [-0.5, +1.0]!
-        for (int b = 0; b < N_ATTN; ++b) {
-            float lo = (b == 0) ? -2.5f : -0.5f;
-            float hi = (b == 0) ?  4.0f :  1.0f;
-            for (int h = 0; h < H; ++h) {
-                float* rbh = params.data() + Layout::rel_bias + (b * H + h) * MAX_T;
-                for (int d = 0; d < MAX_T; ++d) rbh[d] = std::clamp(rbh[d], lo, hi);
+                float inv_cols = 1.0f / static_cast<float>(cols);
+                for (int r = 0; r < rows; ++r) {
+                    float row_ms = 0.0f;
+                    const float* ur = upd + r * cols;
+                    for (int c = 0; c < cols; ++c) row_ms += ur[c] * ur[c];
+                    row_ms *= inv_cols;
+
+                    float vr = b2_nm * opt_v[base + r] + (1.0f - b2_nm) * row_ms;
+                    opt_v[base + r] = vr;
+                    float row_scale = rms_match / (std::sqrt(vr / bc2_nm) + 1e-7f);
+
+                    int row_off = base + r * cols;
+                    for (int c = 0; c < cols; ++c) {
+                        int idx = row_off + c;
+                        float u = ur[c] * row_scale;
+                        float p = params[idx];
+                        float wd_term = (u * p > 0.0f) ? (wd_circuit * p) : 0.0f;
+                        params[idx] = p - lr_muon * (u + wd_term);
+                    }
+                }
+            }
+
+            // Parallel AVX2 per-chunk local cosine-gated Grokfast AdamW
+            const __m256 vclip = _mm256_set1_ps(clip);
+            const __m256 vgb   = _mm256_set1_ps(grok_b);
+            const __m256 vomgb = _mm256_set1_ps(1.0f - grok_b);
+            const __m256 vb1   = _mm256_set1_ps(b1);
+            const __m256 vomb1 = _mm256_set1_ps(1.0f - b1);
+            const __m256 vb2   = _mm256_set1_ps(b2);
+            const __m256 vomb2 = _mm256_set1_ps(1.0f - b2);
+            const __m256 vib1  = _mm256_set1_ps(inv_bc1);
+            const __m256 vib2s = _mm256_set1_ps(inv_bc2_sqrt);
+            const __m256 veps  = _mm256_set1_ps(eps);
+            const __m256 vlra  = _mm256_set1_ps(lr_adam);
+            const __m256 vzero = _mm256_setzero_ps();
+
+            #pragma omp for schedule(dynamic, 2)
+            for (int ci = 0; ci < n_ac; ++ci) {
+                const int base = achunks[ci].base;
+                const int len  = achunks[ci].len;
+                const float wd = achunks[ci].wd;
+                const float grok_a_max = achunks[ci].grok_a_max;
+                const float* gp = G + base;
+                float* ge = grok_ema.data() + base;
+                float* om = opt_m.data() + base;
+                float* ov = opt_v.data() + base;
+                float* pp = params.data() + base;
+
+                __m256 vdot = vzero, vng2 = vzero, vne2 = vzero;
+                int i = 0;
+                for (; i + 8 <= len; i += 8) {
+                    __m256 vg = _mm256_mul_ps(_mm256_loadu_ps(gp + i), vclip);
+                    __m256 ve = _mm256_loadu_ps(ge + i);
+                    vdot = _mm256_fmadd_ps(vg, ve, vdot);
+                    vng2 = _mm256_fmadd_ps(vg, vg, vng2);
+                    vne2 = _mm256_fmadd_ps(ve, ve, vne2);
+                }
+                float dot_ge = hsum256(vdot), ng2 = hsum256(vng2), ne2 = hsum256(vne2);
+                for (; i < len; ++i) {
+                    float g = gp[i] * clip, e_prev = ge[i];
+                    dot_ge += g * e_prev; ng2 += g * g; ne2 += e_prev * e_prev;
+                }
+                float cos_sim = dot_ge / (std::sqrt(ng2 * ne2) + 1e-8f);
+                float local_a = (cos_sim > 0.0f) ? (grok_a_max * cos_sim) : 0.0f;
+                __m256 vla = _mm256_set1_ps(local_a);
+                __m256 vwd = _mm256_set1_ps(wd);
+
+                i = 0;
+                for (; i + 8 <= len; i += 8) {
+                    __m256 vg  = _mm256_mul_ps(_mm256_loadu_ps(gp + i), vclip);
+                    __m256 ve  = _mm256_fmadd_ps(vgb, _mm256_loadu_ps(ge + i), _mm256_mul_ps(vomgb, vg));
+                    _mm256_storeu_ps(ge + i, ve);
+                    __m256 vgf = _mm256_fmadd_ps(vla, ve, vg);
+                    __m256 vm  = _mm256_fmadd_ps(vb1, _mm256_loadu_ps(om + i), _mm256_mul_ps(vomb1, vgf));
+                    __m256 vv  = _mm256_fmadd_ps(vb2, _mm256_loadu_ps(ov + i), _mm256_mul_ps(vomb2, _mm256_mul_ps(vgf, vgf)));
+                    _mm256_storeu_ps(om + i, vm);
+                    _mm256_storeu_ps(ov + i, vv);
+                    __m256 vu  = _mm256_div_ps(_mm256_mul_ps(vm, vib1), _mm256_fmadd_ps(_mm256_sqrt_ps(vv), vib2s, veps));
+                    __m256 vp  = _mm256_loadu_ps(pp + i);
+                    if (wd > 0.0f) {
+                        __m256 m_wd = _mm256_cmp_ps(_mm256_mul_ps(vu, vp), vzero, _CMP_GT_OQ);
+                        vu = _mm256_add_ps(vu, _mm256_and_ps(_mm256_mul_ps(vwd, vp), m_wd));
+                    }
+                    _mm256_storeu_ps(pp + i, _mm256_fnmadd_ps(vlra, vu, vp));
+                }
+                for (; i < len; ++i) {
+                    float g = gp[i] * clip;
+                    ge[i] = grok_b * ge[i] + (1.0f - grok_b) * g;
+                    float gf = g + local_a * ge[i];
+                    om[i] = b1 * om[i] + (1.0f - b1) * gf;
+                    ov[i] = b2 * ov[i] + (1.0f - b2) * gf * gf;
+                    float u = (om[i] * inv_bc1) / (std::sqrt(ov[i]) * inv_bc2_sqrt + eps);
+                    float p = pp[i];
+                    float wd_term = (wd > 0.0f && u * p > 0.0f) ? (wd * p) : 0.0f;
+                    pp[i] = p - lr_adam * (u + wd_term);
+                }
+            }
+
+            #pragma omp single
+            {
+                // Tiny unconditional decay on 2*sigmoid gate logits to prevent permanent boundary saturation (0.00 / 2.00)
+                const float gate_keep = 1.0f - lr_adam * 0.01f;
+                for (int i = Layout::qkv_loop_mod; i < Layout::q_norm; ++i) params[i] *= gate_keep;
+                for (int i = Layout::proj_loop_mod; i < Layout::v_res_logit; ++i) params[i] *= gate_keep;
+                // Allow Tri-Role logits to commit sharply (no decay toward uniform soup; gentle [-4,4] safety clamp)
+                for (int i = Layout::na_router; i < Layout::na_u; ++i) params[i] = std::clamp(params[i], -4.0f, 4.0f);
+                for (int m = 0; m < M; ++m) params[Layout::na_gamma + m] = std::clamp(params[Layout::na_gamma + m], -2.0f, 2.0f);
+
+                // Block-specialized positional bounds: Block 0 (l=0,2,4) = free local/prev-tok [-2.5, +4.0], Block 1 (l=1,3,5) = global induction/copy [-0.5, +1.0]!
+                for (int b = 0; b < N_ATTN; ++b) {
+                    float lo = (b == 0) ? -2.5f : -0.5f;
+                    float hi = (b == 0) ?  4.0f :  1.0f;
+                    for (int h = 0; h < H; ++h) {
+                        float* rbh = params.data() + Layout::rel_bias + (b * H + h) * MAX_T;
+                        for (int d = 0; d < MAX_T; ++d) rbh[d] = std::clamp(rbh[d], lo, hi);
+                    }
+                }
+                // Protect high-frequency RoPE channels in Q/K RMSNorm across both attention blocks
+                for (int d = 0; d < N_ATTN * DH; ++d) {
+                    params[Layout::q_norm + d] = std::clamp(params[Layout::q_norm + d], 0.65f, 2.0f);
+                    params[Layout::k_norm + d] = std::clamp(params[Layout::k_norm + d], 0.65f, 2.0f);
+                }
+                // Keep 2-kernel attention balanced (MaxCenteredSparse logit + tight sparse_margin) & ResFormer copy highway alive!
+                for (int i = 0; i < L * H; ++i) {
+                    params[Layout::rho_loop_b + i]    = std::clamp(params[Layout::rho_loop_b + i], -2.0f, 2.5f);
+                    params[Layout::sparse_margin + i] = std::clamp(params[Layout::sparse_margin + i], -2.0f, 2.0f);
+                    params[Layout::v_res_logit + i]   = std::clamp(params[Layout::v_res_logit + i], -4.0f, 4.0f);
+                }
+                // Floor final-loop Head 0 ResFormer V0 skip (>= 0.15) so copy highway never collapses to 0.00
+                params[Layout::v_res_logit + (L - 1) * H + 0] = std::max(params[Layout::v_res_logit + (L - 1) * H + 0], -1.7f);
+
+                // Keep per-neuron SparseHarmonic & routing biases in healthy numerical range
+                for (int m = 0; m < M; ++m) {
+                    float t_val = params[Layout::sh_tau + m];
+                    if (t_val > 0.0f) t_val -= lr_adam * 0.05f * t_val;
+                    params[Layout::sh_tau + m]   = std::clamp(t_val, -1.0f, 0.75f);
+                    params[Layout::sh_gamma + m] = std::clamp(params[Layout::sh_gamma + m], -3.0f, 3.0f);
+                    params[Layout::sh_omega + m] = std::clamp(params[Layout::sh_omega + m],  0.1f, 5.0f);
+                    params[Layout::sh_kappa + m] = std::clamp(params[Layout::sh_kappa + m], -2.0f, 2.5f);
+                }
+                for (int i = 0; i < L * P_ACT; ++i) {
+                    params[Layout::act_bias + i] = std::clamp(params[Layout::act_bias + i], -3.0f, 3.0f);
+                }
+                for (int l = 0; l < L; ++l) {
+                    params[Layout::halt_bias + l]    = std::min(params[Layout::halt_bias + l], -1.2f);
+                    params[Layout::mhc_mix + l]      = std::clamp(params[Layout::mhc_mix + l], -2.2f, 2.2f);
+                    params[Layout::harv_s0_gate + l] = std::clamp(params[Layout::harv_s0_gate + l], -4.0f, 4.0f);
+                }
+            }
+
+            // Parallel AVX2 EMA shadow weights update
+            __m256 vd = _mm256_set1_ps(ema_d), vom = _mm256_set1_ps(om_d);
+            #pragma omp for schedule(static)
+            for (int i = 0; i < N_PARAMS; i += 8) {
+                if (i + 8 <= N_PARAMS) {
+                    _mm256_storeu_ps(ema_params.data() + i,
+                        _mm256_fmadd_ps(vd, _mm256_loadu_ps(ema_params.data() + i),
+                                        _mm256_mul_ps(vom, _mm256_loadu_ps(params.data() + i))));
+                } else {
+                    for (int k = i; k < N_PARAMS; ++k) ema_params[k] = ema_d * ema_params[k] + om_d * params[k];
+                }
             }
         }
-        // Protect high-frequency RoPE channels in Q/K RMSNorm across both attention blocks
-        for (int d = 0; d < N_ATTN * DH; ++d) {
-            params[Layout::q_norm + d] = std::clamp(params[Layout::q_norm + d], 0.65f, 2.0f);
-            params[Layout::k_norm + d] = std::clamp(params[Layout::k_norm + d], 0.65f, 2.0f);
-        }
-        // Keep 2-kernel attention balanced (MaxCenteredSparse logit + tight sparse_margin) & ResFormer copy highway alive!
-        for (int i = 0; i < L * H; ++i) {
-            params[Layout::rho_loop_b + i]    = std::clamp(params[Layout::rho_loop_b + i], -2.0f, 2.5f);
-            params[Layout::sparse_margin + i] = std::clamp(params[Layout::sparse_margin + i], -2.0f, 2.0f);
-            params[Layout::v_res_logit + i]   = std::clamp(params[Layout::v_res_logit + i], -4.0f, 4.0f);
-        }
-        // Floor final-loop Head 0 ResFormer V0 skip (>= 0.15) so copy highway never collapses to 0.00
-        params[Layout::v_res_logit + (L - 1) * H + 0] = std::max(params[Layout::v_res_logit + (L - 1) * H + 0], -1.7f);
-
-        // Keep per-neuron SparseHarmonic & routing biases in healthy numerical range
-        // Gentle positive-tau relaxation prevents one-way threshold ratchet & double-sparsity squeeze
-        for (int m = 0; m < M; ++m) {
-            float t_val = params[Layout::sh_tau + m];
-            if (t_val > 0.0f) t_val -= lr_adam * 0.05f * t_val;
-            params[Layout::sh_tau + m]   = std::clamp(t_val, -1.0f, 0.75f);
-            params[Layout::sh_gamma + m] = std::clamp(params[Layout::sh_gamma + m], -3.0f, 3.0f);
-            params[Layout::sh_omega + m] = std::clamp(params[Layout::sh_omega + m],  0.1f, 5.0f);
-            params[Layout::sh_kappa + m] = std::clamp(params[Layout::sh_kappa + m], -2.0f, 2.5f);
-        }
-        for (int i = 0; i < L * P_ACT; ++i) {
-            params[Layout::act_bias + i] = std::clamp(params[Layout::act_bias + i], -3.0f, 3.0f);
-        }
-        // Expert router bias kept unconstrained; DeepSeek-V3 route_bal handles load balance
-
-        for (int l = 0; l < L; ++l) {
-            params[Layout::halt_bias + l]    = std::min(params[Layout::halt_bias + l], -1.2f);
-            params[Layout::mhc_mix + l]      = std::clamp(params[Layout::mhc_mix + l], -2.2f, 2.2f);
-            params[Layout::harv_s0_gate + l] = std::clamp(params[Layout::harv_s0_gate + l], -4.0f, 4.0f);
-        }
-
-        // Update EMA shadow weights (ramping decay from 0.90 -> 0.995) with AVX2 (~0.02 ms)
-        float ema_d = std::min(0.995f, 1.0f - 1.0f / static_cast<float>(opt_step + 10));
-        float om_d = 1.0f - ema_d;
-        __m256 vd = _mm256_set1_ps(ema_d), vom = _mm256_set1_ps(om_d);
-        int i = 0;
-        for (; i + 8 <= N_PARAMS; i += 8) {
-            _mm256_storeu_ps(ema_params.data() + i,
-                _mm256_fmadd_ps(vd, _mm256_loadu_ps(ema_params.data() + i),
-                                _mm256_mul_ps(vom, _mm256_loadu_ps(params.data() + i))));
-        }
-        for (; i < N_PARAMS; ++i) ema_params[i] = ema_d * ema_params[i] + om_d * params[i];
     }
 
     void train_step(const int32_t* bx, const int32_t* by, const uint8_t* bm,
@@ -4266,7 +4444,7 @@ struct Engine {
                     float* out_stats) {
         float inv_B = 1.0f / static_cast<float>(B);
 
-        // Precompute T_eff and sort samples longest-first so dynamic OpenMP scheduling eliminates tail idle time!
+        // Greedy LPT (Longest-Processing-Time) bin-packing by O(T^2)+O(T) cost across n_threads!
         int order[64];
         int t_effs[64];
         int n_ord = std::min(B, 64);
@@ -4278,11 +4456,19 @@ struct Engine {
             order[b] = b;
         }
         std::sort(order, order + n_ord, [&](int a, int b) { return t_effs[a] > t_effs[b]; });
-        // Deterministic snake-order across n_threads so static,1 perfectly balances sequence lengths!
-        for (int row = 1; row * n_threads < n_ord; row += 2) {
-            int s_idx = row * n_threads;
-            int e_idx = std::min(s_idx + n_threads, n_ord);
-            std::reverse(order + s_idx, order + e_idx);
+        const int nt = std::min(n_threads, 32);
+        int t_bins[32][64];
+        int t_cnt[32]{};
+        int64_t t_load[32]{};
+        for (int idx = 0; idx < n_ord; ++idx) {
+            int b = order[idx];
+            int best_th = 0;
+            for (int th = 1; th < nt; ++th) {
+                if (t_load[th] < t_load[best_th]) best_th = th;
+            }
+            t_bins[best_th][t_cnt[best_th]++] = b;
+            int64_t te = t_effs[b];
+            t_load[best_th] += te * (te + 180);
         }
 
         pack_weights(params.data());
@@ -4297,24 +4483,44 @@ struct Engine {
             std::memset(G, 0, sizeof(float) * N_PARAMS);
             std::memset(w.exp_cnt, 0, sizeof(w.exp_cnt));
 
-            #pragma omp for schedule(static, 1)
-            for (int idx = 0; idx < B; ++idx) {
-                int b = (idx < n_ord) ? order[idx] : idx;
-                const int32_t* x_row = bx + b * T;
-                const int32_t* y_row = by + b * T;
-                const uint8_t* m_row = bm + b * T;
-                int T_eff = (idx < n_ord) ? t_effs[b] : T;
-                if (idx >= n_ord) { while (T_eff > 1 && x_row[T_eff - 1] == 0) --T_eff; }
-                int sample_mask = 0;
-                for (int t = 0; t < T_eff; ++t) sample_mask += m_row[t];
-                float inv_sm = inv_B / static_cast<float>(std::max(1, sample_mask));
-                float l1 = 0.0f, af = 0.0f, dp = 0.0f;
-                forward_sample(x_row, T_eff, w, l1, af, dp, nullptr, m_row);
-                float ce_b = backward_sample(x_row, y_row, m_row, T_eff, inv_sm, inv_B, w, G);
-                ce_total += ce_b / static_cast<float>(std::max(1, sample_mask));
-                af_total += af;
-                depth_total += dp;
+            if (tid < nt) {
+                for (int k = 0; k < t_cnt[tid]; ++k) {
+                    int b = t_bins[tid][k];
+                    const int32_t* x_row = bx + b * T;
+                    const int32_t* y_row = by + b * T;
+                    const uint8_t* m_row = bm + b * T;
+                    int T_eff = t_effs[b];
+                    int sample_mask = 0;
+                    for (int t = 0; t < T_eff; ++t) sample_mask += m_row[t];
+                    float inv_sm = inv_B / static_cast<float>(std::max(1, sample_mask));
+                    float l1 = 0.0f, af = 0.0f, dp = 0.0f;
+                    forward_sample(x_row, T_eff, w, l1, af, dp, nullptr, m_row);
+                    float ce_b = backward_sample(x_row, y_row, m_row, T_eff, inv_sm, inv_B, w, G);
+                    ce_total += ce_b / static_cast<float>(std::max(1, sample_mask));
+                    af_total += af;
+                    depth_total += dp;
+                }
             }
+            if (B > n_ord) {
+                #pragma omp for schedule(static, 1)
+                for (int b = n_ord; b < B; ++b) {
+                    const int32_t* x_row = bx + b * T;
+                    const int32_t* y_row = by + b * T;
+                    const uint8_t* m_row = bm + b * T;
+                    int T_eff = T;
+                    while (T_eff > 1 && x_row[T_eff - 1] == 0) --T_eff;
+                    int sample_mask = 0;
+                    for (int t = 0; t < T_eff; ++t) sample_mask += m_row[t];
+                    float inv_sm = inv_B / static_cast<float>(std::max(1, sample_mask));
+                    float l1 = 0.0f, af = 0.0f, dp = 0.0f;
+                    forward_sample(x_row, T_eff, w, l1, af, dp, nullptr, m_row);
+                    float ce_b = backward_sample(x_row, y_row, m_row, T_eff, inv_sm, inv_B, w, G);
+                    ce_total += ce_b / static_cast<float>(std::max(1, sample_mask));
+                    af_total += af;
+                    depth_total += dp;
+                }
+            }
+            #pragma omp barrier
 
             // Parallel AVX2 thread-gradient reduction into t_grads[0]
             #pragma omp for schedule(static)
