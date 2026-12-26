@@ -15,6 +15,9 @@
 #include <span>
 #include <utility>
 #include <vector>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 namespace loom {
 
@@ -1724,6 +1727,16 @@ struct Engine {
         ws.resize(n_threads);
         kv_base_ws.resize(n_threads);
         kv_ws.resize(n_threads);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        auto hint_hp = [](void* ptr, size_t bytes) noexcept {
+            uintptr_t p = reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t(4095);
+            size_t len = bytes + (reinterpret_cast<uintptr_t>(ptr) - p);
+            ::madvise(reinterpret_cast<void*>(p), len, MADV_HUGEPAGE);
+        };
+        hint_hp(ws.data(),         ws.size()         * sizeof(SampleWorkspace));
+        hint_hp(kv_base_ws.data(), kv_base_ws.size() * sizeof(KVCache));
+        hint_hp(kv_ws.data(),      kv_ws.size()      * sizeof(KVCache));
+#endif
         t_grads.resize(n_threads, std::vector<float>(N_PARAMS, 0.0f));
         init_params(seed);
     }
